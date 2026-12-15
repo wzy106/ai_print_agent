@@ -1,0 +1,108 @@
+"""集中配置模块：项目路径锚定、默认参数、数据模型与来源常量。
+GUI（floating_window.py）与后台监控（watch_print.py）共用，避免默认值两处漂移。
+"""
+from __future__ import annotations
+
+import json
+import os
+from dataclasses import dataclass
+from pathlib import Path
+
+# 项目根目录（以本文件位置为基准，避免启动目录不同导致数据库/日志路径漂移）
+PROJECT_DIR = Path(__file__).resolve().parent
+
+DEFAULT_WATCH_DIR = Path(r"C:\打印接收")
+DEFAULT_OLLAMA_HOST = os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434").rstrip("/")
+DEFAULT_OLLAMA_MODEL = os.environ.get("OLLAMA_MODEL", "qwen2.5:3b")
+DEFAULT_VISION_MODEL = os.environ.get("OLLAMA_VISION_MODEL", "qwen2.5vl:3b")
+DEFAULT_DB_PATH = PROJECT_DIR / "print_logs.db"
+DEFAULT_LOG_DIR = PROJECT_DIR / "logs"
+SETTINGS_FILE = PROJECT_DIR / "settings.json"
+
+# 支持直接打印的文件后缀（watch_print / print_engine / quote 共用同一份白名单）
+IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".gif", ".tiff", ".tif"}
+TEXT_SUFFIXES = {".txt", ".md", ".csv", ".log", ".json", ".xml", ".html", ".htm"}
+OFFICE_SUFFIXES = {".docx", ".doc", ".xlsx", ".xls", ".pptx", ".ppt"}
+SUPPORTED_SUFFIXES = IMAGE_SUFFIXES | TEXT_SUFFIXES | OFFICE_SUFFIXES | {".pdf"}
+
+# 打印报价表（元/张）：键为 (color, sides)；双面按一张纸两面计费
+PRICE_PER_SHEET = {
+    ("mono", "single"): 0.5,
+    ("mono", "double"): 0.8,
+    ("color", "single"): 2.0,
+    ("color", "double"): 3.5,
+}
+
+# 日志 source 取值
+SOURCE_FILENAME = "filename"
+SOURCE_OLLAMA_TEXT = "ollama_text"
+SOURCE_OLLAMA_VISION = "ollama_vision"
+SOURCE_CLIPBOARD_TEXT = "clipboard_text"
+SOURCE_CLIPBOARD_OLLAMA = "clipboard_ollama"
+
+
+def load_user_settings() -> dict:
+    """读取用户设置（settings.json）；文件不存在或损坏时返回空字典。"""
+    try:
+        data = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def save_user_settings(data: dict) -> None:
+    """保存用户设置到 settings.json（UTF-8、缩进 2）。"""
+    SETTINGS_FILE.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+@dataclass(frozen=True)
+class Config:
+    """【配置类】保存全局运行参数，实例化后不可更改（frozen=True）。"""
+    watch_dir: Path
+    ollama_host: str
+    ollama_model: str
+    ollama_vision_model: str
+    ollama_timeout: float
+    ollama_retries: int
+    stable_seconds: float
+    stable_timeout: float
+    poll_interval: float
+    workers: int
+    include_existing: bool
+    processed_ttl: float
+    processed_max: int
+    log_level: str
+    db_path: Path
+    printer_name: str | None = None
+
+
+def default_config(**overrides) -> Config:
+    """返回一份带默认值的 Config，可覆盖任意字段（GUI 与 CLI 共用）。
+
+    默认值之上会叠加 settings.json 中的用户设置（监控目录、指定打印机）。
+    """
+    values = dict(
+        watch_dir=Path(DEFAULT_WATCH_DIR),
+        ollama_host=DEFAULT_OLLAMA_HOST,
+        ollama_model=DEFAULT_OLLAMA_MODEL,
+        ollama_vision_model=DEFAULT_VISION_MODEL,
+        ollama_timeout=60.0,
+        ollama_retries=3,
+        stable_seconds=0.8,
+        stable_timeout=60.0,
+        poll_interval=1.0,
+        workers=2,
+        include_existing=False,
+        processed_ttl=86400.0,
+        processed_max=20000,
+        log_level="INFO",
+        db_path=Path(DEFAULT_DB_PATH),
+        printer_name=None,
+    )
+    user = load_user_settings()
+    if user.get("watch_dir"):
+        values["watch_dir"] = Path(user["watch_dir"])
+    if user.get("printer_name"):
+        values["printer_name"] = user["printer_name"]
+    values.update(overrides)
+    return Config(**values)

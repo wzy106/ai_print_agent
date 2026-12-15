@@ -1,0 +1,239 @@
+"""共享处理管线：GUI（floating_window.py）与后台监控（watch_print.py）共用的
+“解析意图 → 报价/确认 → 执行打印 → 写入订单与日志”闭环。
+"""
+from __future__ import annotations
+
+import logging
+import os
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable
+
+from orders import ORDER_CANCELLED, ORDER_FAILED, ORDER_PRINTED, OrderDB
+from quote import Quote, build_quote
+
+log = logging.getLogger("pipeline")
+
+# 永久性错误特征：命中这些信息说明重试也不会成功，应直接熔断而不是空转
+PERMANENT_ERROR_HINTS = (
+    "不支持", "未知格式", "损坏", "加密", "密码", "corrupt", "password", "invalid",
+)
+
+
+def _is_permanent_error(message: str) -> bool:
+    lower = (message or "").lower()
+    return any(hint in lower for hint in PERMANENT_ERROR_HINTS)
+
+
+@dataclass(frozen=True)
+class ProcessResult:
+    """统一处理结果模型。
+
+    status 取值：
+    - success   : 真实打印成功出纸
+    - saved     : 无实体打印机/缺少 SumatraPDF，已保存 PDF 到桌面（模式 A）
+    - fallback  : 真实打印异常/硬件受限后降级（B->B 降配或 B->A 存桌面）
+    - ignored   : 意图判定无需打印
+    - cancelled : 店长在确认框中取消打印
+    - failed    : 解析失败或处理异常
+    """
+    status: str
+    message: str = ""
+    mode: str | None = None
+    output_path: str | None = None
+    intent: Any = None
+    source: str = ""
+    order_no: str | None = None
+    quote: Quote | None = None
+    retryable: bool = True
+
+
+@dataclass(frozen=True)
+class ConfirmDecision:
+    """确认框返回的决定：是否打印 + 客户昵称/备注。"""
+    confirmed: bool
+    customer: str = ""
+
+
+def _elapsed_ms(start: float) -> int:
+    return int((time.monotonic() - start) * 1000)
+
+
+def _cleanup(*paths: str | None) -> None:
+    for item in paths:
+        if item and os.path.exists(item):
+            try:
+                os.remove(item)
+            except OSError:
+                pass
+
+
+def process_file(
+    path: Path,
+    config: Any,
+    engine: Any,
+    db: Any,
+    requirement_text: str | None = None,
+    cancel_check: Callable[[], bool] | None = None,
+    confirm_callback: Callable[[Quote, str], ConfirmDecision] | None = None,
+    orders_db: Any = None,
+) -> ProcessResult:
+    """统一处理入口。
+
+    :param path: 待处理文件
+    :param config: Config 对象
+    :param engine: PrintEngine 实例
+    :param db: PrintLogDB 实例
+    :param requirement_text: 剪贴板/手动输入的需求文字（优先级高于模型解析）
+    :param cancel_check: 可选取消回调（GUI 退出时返回 True 以中断任务）
+    :param confirm_callback: 可选确认回调 (quote, order_no) -> ConfirmDecision；
+                             为 None 时自动确认直接打印（后台监控模式）
+    :param orders_db: 可选 OrderDB 实例；为 None 时内部创建并负责关闭
+    """
+    # 延迟导入，避免 watch_print ↔ pipeline 的循环导入
+    from settings import SOURCE_CLIPBOARD_OLLAMA, SOURCE_CLIPBOARD_TEXT
+    from watch_print import analyze_print_intent, analyze_requirement_intent, parse_filename_intent
+
+    start = time.monotonic()
+    intent = None
+    source = ""
+
+    try:
+        # 【优先级 1】文字需求：先正则解析（零延迟）；不明确时用文本大模型结合文件名联合解析
+        if requirement_text:
+            fake_filename = f"req_{requirement_text}.txt"
+            intent = parse_filename_intent(fake_filename)
+            if intent is not None:
+                source = SOURCE_CLIPBOARD_TEXT
+            else:
+                intent = analyze_requirement_intent(requirement_text, path.name, config)
+                source = SOURCE_CLIPBOARD_OLLAMA
+                if intent is None:
+                    db.log(
+                        path, intent=None, source=source, status="failed",
+                        error="复制文字未能解析出打印参数", duration_ms=_elapsed_ms(start),
+                    )
+                    return ProcessResult(status="failed", message="复制文字未能解析出打印参数", source=source)
+
+        # 【优先级 2】文件名正则 → Ollama 文本/视觉模型兜底
+        if intent is None:
+            intent, source = analyze_print_intent(path, config)
+
+        if intent is None:
+            db.log(
+                path, intent=None, source=source, status="failed",
+                error="意图解析失败", duration_ms=_elapsed_ms(start),
+            )
+            return ProcessResult(status="failed", message="意图解析失败", source=source)
+
+        if not intent.need_print:
+            db.log(path, intent=intent, source=source, status="ignored", duration_ms=_elapsed_ms(start))
+            return ProcessResult(status="ignored", message="无需打印", intent=intent, source=source)
+
+        if intent.inferred:
+            log.warning("文件名未包含明确需求，按推断执行。文件=%s", path.name)
+
+        if cancel_check and cancel_check():
+            db.log(
+                path, intent=intent, source=source, status="failed",
+                error="用户退出，任务已取消", duration_ms=_elapsed_ms(start),
+            )
+            return ProcessResult(status="failed", message="任务已取消", intent=intent, source=source)
+
+        # 【报价前置】统一转成 PDF 一次；页数统计、缩略图预览与最终打印都复用这个 PDF
+        try:
+            prepared_pdf = engine.prepare_pdf(str(path))
+        except Exception as exc:
+            message = str(exc)
+            retryable = not isinstance(exc, ValueError) and not _is_permanent_error(message)
+            db.log(
+                path, intent=intent, source=source, status="failed",
+                error=message, duration_ms=_elapsed_ms(start),
+            )
+            return ProcessResult(
+                status="failed", message=message, intent=intent, source=source, retryable=retryable,
+            )
+
+        thumb_path = None
+        owns_orders = False
+        try:
+            if orders_db is None:
+                orders_db = OrderDB(config.db_path)
+                owns_orders = True
+
+            quote = build_quote(
+                path, intent, prepared_pdf,
+                temp_dir=Path(prepared_pdf).parent,
+                make_preview=confirm_callback is not None,
+            )
+            thumb_path = quote.thumbnail_path
+
+            # 重试幂等：同一文件 + 同一需求上次失败时，复用原订单而不是重复建单
+            existing_failed = orders_db.find_failed_order(str(path), requirement_text or "")
+            if existing_failed is not None:
+                order_no = existing_failed["order_no"]
+                orders_db.reopen_order(order_no, quote)
+            else:
+                order_no = orders_db.create_order(
+                    file_name=path.name, file_path=str(path),
+                    requirement=requirement_text or "", intent=intent, quote=quote,
+                )
+
+            confirmed, customer = True, ""
+            if confirm_callback is not None:
+                decision = confirm_callback(quote, order_no)
+                confirmed = bool(decision.confirmed)
+                customer = (decision.customer or "").strip()
+                if customer:
+                    orders_db.update_customer(order_no, customer)
+
+            if not confirmed:
+                orders_db.set_status(order_no, ORDER_CANCELLED)
+                db.log(
+                    path, intent=intent, source=source, status="cancelled",
+                    error="用户取消打印", duration_ms=_elapsed_ms(start), order_no=order_no,
+                )
+                return ProcessResult(
+                    status="cancelled", message="已取消打印", intent=intent, source=source,
+                    order_no=order_no, quote=quote,
+                )
+
+            # 【执行打印】把 intent 下发给底层引擎（复用预转换 PDF）
+            engine_result = engine.execute(str(path), intent, prepared_pdf=prepared_pdf)
+            duration_ms = _elapsed_ms(start)
+            error = engine_result.message if engine_result.status in ("failed", "fallback") else None
+            order_status = ORDER_FAILED if engine_result.status == "failed" else ORDER_PRINTED
+            orders_db.set_status(order_no, order_status)
+            db.log(
+                path, intent=intent, source=source, status=engine_result.status, error=error,
+                mode=engine_result.mode, output_path=engine_result.output_path,
+                duration_ms=duration_ms, order_no=order_no,
+            )
+            retryable = not (engine_result.status == "failed" and _is_permanent_error(engine_result.message))
+            return ProcessResult(
+                status=engine_result.status,
+                message=engine_result.message,
+                mode=engine_result.mode,
+                output_path=engine_result.output_path,
+                intent=intent,
+                source=source,
+                order_no=order_no,
+                quote=quote,
+                retryable=retryable,
+            )
+        finally:
+            _cleanup(prepared_pdf, thumb_path)
+            if owns_orders and orders_db is not None:
+                orders_db.close()
+
+    except Exception as exc:
+        log.exception("处理文件异常：%s", path.name)
+        try:
+            db.log(
+                path, intent=intent, source=source or "system", status="failed",
+                error=str(exc), duration_ms=_elapsed_ms(start),
+            )
+        except Exception:
+            log.exception("写入失败日志异常：%s", path.name)
+        return ProcessResult(status="failed", message=str(exc), intent=intent, source=source)

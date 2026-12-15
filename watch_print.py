@@ -25,12 +25,18 @@ import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-# 导入真实打印引擎
+# 导入真实打印引擎与共享处理管线
 from print_engine import PrintEngine
+from pipeline import ProcessResult, process_file
+from settings import (
+    Config, DEFAULT_DB_PATH, DEFAULT_OLLAMA_HOST, DEFAULT_OLLAMA_MODEL,
+    DEFAULT_VISION_MODEL, DEFAULT_WATCH_DIR, IMAGE_SUFFIXES, TEXT_SUFFIXES,
+    SOURCE_FILENAME, SOURCE_OLLAMA_TEXT, SOURCE_OLLAMA_VISION, load_user_settings,
+)
 
 # ==========================================
 # 全局配置与常量
@@ -38,21 +44,12 @@ from print_engine import PrintEngine
 # 获取当前模块的日志记录器
 log = logging.getLogger("watch_print")
 
-# 默认配置参数
-DEFAULT_WATCH_DIR = Path(r"C:\打印接收")
-DEFAULT_OLLAMA_HOST = os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434").rstrip("/")
-DEFAULT_OLLAMA_MODEL = os.environ.get("OLLAMA_MODEL", "qwen2.5:3b")
-DEFAULT_VISION_MODEL = os.environ.get("OLLAMA_VISION_MODEL", "qwen2.5vl:3b")
-DEFAULT_DB_PATH = Path("print_logs.db")
-
 # 忽略的系统临时文件后缀（如下载未完成的文件）
 IGNORE_SUFFIXES = {".tmp", ".temp", ".crdownload", ".part"}
 # 忽略的隐藏文件或临时锁定文件前缀
 IGNORE_PREFIXES = ("~$", ".")
-# 允许读取文本预览的后缀
-TEXT_PREVIEW_SUFFIXES = {".txt", ".md", ".csv", ".json", ".xml", ".html", ".htm", ".log"}
-# 支持的图片后缀
-IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".gif", ".tiff", ".tif"}
+# 允许读取文本预览的后缀（与 settings.TEXT_SUFFIXES 保持一致，保留旧名兼容）
+TEXT_PREVIEW_SUFFIXES = TEXT_SUFFIXES
 
 MAX_PREVIEW_CHARS = 800
 MAX_IMAGE_BYTES = 20 * 1024 * 1024
@@ -62,35 +59,10 @@ MAX_COPIES = 100
 OLLAMA_RETRY_CAP = 60.0
 MAX_FAIL_RETRIES = 10  # 最大重试次数，超过则熔断（死信）
 
-# 日志 source 取值
-SOURCE_FILENAME = "filename"
-SOURCE_OLLAMA_TEXT = "ollama_text"
-SOURCE_OLLAMA_VISION = "ollama_vision"
-
 
 # ==========================================
 # 数据模型定义 (Data Classes)
 # ==========================================
-@dataclass(frozen=True)
-class Config:
-    """【配置类】保存全局运行参数，实例化后不可更改（frozen=True）。"""
-    watch_dir: Path
-    ollama_host: str
-    ollama_model: str
-    ollama_vision_model: str
-    ollama_timeout: float
-    ollama_retries: int
-    stable_seconds: float
-    stable_timeout: float
-    poll_interval: float
-    workers: int
-    include_existing: bool
-    processed_ttl: float
-    processed_max: int
-    log_level: str
-    db_path: Path
-
-
 @dataclass(frozen=True)
 class PrintIntent:
     """【意图类】保存解析出来的打印需求（是否打印、份数、颜色、单双面）。"""
@@ -271,30 +243,45 @@ class PrintLogDB:
                     id INTEGER PRIMARY KEY AUTOINCREMENT, file_name TEXT NOT NULL, file_path TEXT NOT NULL,
                     file_size INTEGER, suffix TEXT, need_print INTEGER NOT NULL, copies INTEGER,
                     color TEXT, sides TEXT, inferred INTEGER NOT NULL DEFAULT 0, source TEXT NOT NULL,
-                    status TEXT NOT NULL, error TEXT, created_at TEXT NOT NULL
+                    status TEXT NOT NULL, error TEXT, created_at TEXT NOT NULL,
+                    mode TEXT, output_path TEXT, duration_ms INTEGER, order_no TEXT
                 )
             """)
+            # 轻量迁移：为旧库补齐新增列（mode / output_path / duration_ms / order_no）
+            existing = {row["name"] for row in self._conn.execute("PRAGMA table_info(print_logs)")}
+            for column, ddl in (
+                ("mode", "TEXT"), ("output_path", "TEXT"),
+                ("duration_ms", "INTEGER"), ("order_no", "TEXT"),
+            ):
+                if column not in existing:
+                    self._conn.execute(f"ALTER TABLE print_logs ADD COLUMN {column} {ddl}")
             self._conn.execute("CREATE INDEX IF NOT EXISTS idx_print_logs_created ON print_logs(created_at)")
             self._conn.commit()
 
-    def log(self, path: Path, *, intent: PrintIntent | None, source: str, status: str, error: str | None = None) -> None:
+    def log(
+        self, path: Path, *, intent: PrintIntent | None, source: str, status: str,
+        error: str | None = None, mode: str | None = None,
+        output_path: str | None = None, duration_ms: int | None = None,
+        order_no: str | None = None,
+    ) -> None:
         """【写入日志】将一次处理结果写入 SQLite 数据库。"""
         try: size = path.stat().st_size
         except OSError: size = None
-        
+
         row = (
             path.name, str(path), size, path.suffix.lower(),
             1 if intent and intent.need_print else 0,
             intent.copies if intent else None, intent.color if intent else None, intent.sides if intent else None,
             1 if intent and intent.inferred else 0, source, status, error,
-            datetime.now(timezone.utc).isoformat(),
+            datetime.now().astimezone().isoformat(),
+            mode, output_path, duration_ms, order_no,
         )
         with self._lock:
             try:
                 self._conn.execute("""
                     INSERT INTO print_logs
-                    (file_name, file_path, file_size, suffix, need_print, copies, color, sides, inferred, source, status, error, created_at)
-                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    (file_name, file_path, file_size, suffix, need_print, copies, color, sides, inferred, source, status, error, created_at, mode, output_path, duration_ms, order_no)
+                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 """, row)
                 self._conn.commit()
             except sqlite3.Error:
@@ -376,9 +363,18 @@ _EXPLICIT_FILENAME_RE = re.compile(
 
 
 def _parse_cn_number(text: str) -> int | None:
-    """【中文数字解析】把“十五”、“二十”等中文数字转为阿拉伯数字。"""
+    """【中文数字解析】把“十五”、“二十”、“一百零五”等中文数字转为阿拉伯数字。"""
+    if not text:
+        return None
+    text = text.lstrip("零") or "零"
+    if "百" in text:
+        left, _, right = text.partition("百")
+        hundreds = _CN_DIGITS.get(left, 1) if left else 1
+        rest = _parse_cn_number(right) if right else 0
+        if rest is None:
+            return None
+        return hundreds * 100 + rest
     if text == "十": return 10
-    if text == "百": return 100
     if text.startswith("十"):
         ones = _CN_DIGITS.get(text[1], 0) if len(text) > 1 else 0
         return 10 + ones
@@ -503,11 +499,13 @@ def _call_ollama_once(path: Path, config: Config) -> tuple[PrintIntent, str]:
     }
 
     if is_image:
-        try: raw = path.read_bytes()
+        try: image_size = path.stat().st_size
         except OSError as exc: raise RuntimeError(f"读取图片失败：{path.name}") from exc
-        if len(raw) > MAX_IMAGE_BYTES:
+        if image_size > MAX_IMAGE_BYTES:
             log.warning("图片过大降级文本模型：%s", path.name)
         else:
+            try: raw = path.read_bytes()
+            except OSError as exc: raise RuntimeError(f"读取图片失败：{path.name}") from exc
             payload["images"] = [base64.b64encode(raw).decode("ascii")]
             payload["model"] = config.ollama_vision_model
             used_vision = True
@@ -543,6 +541,51 @@ def analyze_print_intent(path: Path, config: Config) -> tuple[PrintIntent | None
             
     log.error("大模型多次失败：%s | %s", path.name, last_error)
     return None, fallback_source
+
+
+def build_requirement_prompt(requirement_text: str, filename: str) -> str:
+    """【需求文字提示词】把剪贴板需求文字与文件名一起交给大模型，补正则解析不到的口语化表达。"""
+    return (
+        "你是打印店的意图识别助手。店长复制了客户的需求文字，并拖入了待打印文件。\n"
+        "请结合需求文字和文件名，提取打印需求，只输出一个 JSON 对象，不要输出解释或 Markdown。\n"
+        'JSON 格式：{"need_print": true, "copies": 2, "color": "color", "sides": "double"}\n'
+        "字段说明：\n"
+        "- need_print: 需要打印为 true；明确表示不打印为 false。\n"
+        "- copies: 1 到 100 的整数。\n"
+        "- color: \"color\" 或 \"mono\"。\n"
+        "- sides: \"single\" 或 \"double\"。\n"
+        "规则：需求文字中明确写出的参数必须照做；未提及的默认 1 份 / mono / single。\n"
+        f"文件名：{filename}\n"
+        f"需求文字：{requirement_text}\n"
+    )
+
+
+def analyze_requirement_intent(requirement_text: str, filename: str, config: Config) -> PrintIntent | None:
+    """【需求文字解析】正则无法解析剪贴板需求时，调用文本大模型结合文件名联合解析。"""
+    payload = {
+        "model": config.ollama_model,
+        "prompt": build_requirement_prompt(requirement_text, filename),
+        "stream": False, "format": "json", "options": {"temperature": 0},
+    }
+    last_error: Exception | None = None
+    for attempt in range(1, max(1, config.ollama_retries) + 1):
+        try:
+            body = _ollama_request(config.ollama_host, "POST", "/api/generate", payload, config.ollama_timeout)
+            data = extract_json_object(str(body.get("response", "")).strip())
+            if data is None:
+                raise ValueError("模型未返回合法 JSON")
+            intent = validate_intent(data)
+            return PrintIntent(
+                need_print=intent.need_print, copies=intent.copies,
+                color=intent.color, sides=intent.sides, inferred=True,
+            )
+        except Exception as exc:
+            last_error = exc
+            log.warning("需求文字解析失败（%s/%s）：%s", attempt, config.ollama_retries, exc)
+            if attempt < config.ollama_retries:
+                time.sleep(min(2.0 * attempt, 8.0))
+    log.error("需求文字多次解析失败：%s", last_error)
+    return None
 
 
 # ==========================================
@@ -591,7 +634,7 @@ class WatchService:
         self.config = config
         self.tracker = FileTracker(config.processed_ttl, config.processed_max)
         self.db = PrintLogDB(config.db_path)
-        self.print_engine = PrintEngine()  # 实例化打印引擎
+        self.print_engine = PrintEngine(config.printer_name)  # 实例化打印引擎（可指定打印机）
         
         # 队列中存 (去重Key, 原始Path)，兼顾去重和展示
         self.queue: queue.Queue[tuple[str, Path] | None] = queue.Queue()
@@ -662,11 +705,22 @@ class WatchService:
             finally:
                 self.queue.task_done()
 
+    def _schedule_retry(self, key: str, path: Path, result: ProcessResult) -> None:
+        """【失败重试】释放处理权并按退避调度重试；达到上限时写 dead 熔断记录。"""
+        delay = self.tracker.release_for_retry(key)
+        if delay == -1.0:
+            self.db.log(
+                path, intent=result.intent, source=result.source or "system",
+                status="dead", error="max retries exceeded",
+            )
+        elif delay > 0:
+            log.info("%.1f 秒后重试：%s", delay, path.name)
+
     def _handle_claimed(self, key: str, path: Path) -> None:
-        """【核心处理闭环】等待稳定 -> 识别意图 -> 打印 -> 落库记录。"""
+        """【核心处理闭环】等待稳定 -> 委托共享 pipeline 处理 -> 按结果调度重试/完成。"""
         if should_ignore(path):
             self.tracker.release(key); return
-            
+
         if not wait_until_stable(path, self.config.stable_seconds, self.config.stable_timeout):
             delay = self.tracker.release_for_retry(key)
             if delay > 0: log.info("文件未就绪，%.1f 秒后可重试：%s", delay, path.name)
@@ -677,47 +731,44 @@ class WatchService:
             self.tracker.release(key); return
 
         log.info("检测到新文件：%s", path.name)
-        intent, source = analyze_print_intent(path, self.config)
-
-        if intent is None:
-            self.db.log(path, intent=None, source=source, status="failed", error="intent recognition failed")
-            delay = self.tracker.release_for_retry(key)
-            if delay > 0: log.info("意图识别失败，%.1f 秒后重试", delay)
-            else: self.db.log(path, intent=None, source=source, status="dead", error="max retries exceeded")
+        try:
+            result = process_file(path, self.config, self.print_engine, self.db)
+        except Exception as exc:
+            # pipeline 内部已有兜底，这里作为最后防线，避免 worker 线程异常退出
+            log.exception("处理文件异常：%s", path.name)
+            self._schedule_retry(key, path, ProcessResult(status="failed", message=str(exc), source="system"))
             return
 
-        if not intent.need_print:
-            self.db.log(path, intent=intent, source=source, status="ignored")
+        if result.status == "ignored":
             log.info("忽略文件：%s", path.name)
             self.tracker.complete(key, fp); return
 
-        if intent.inferred:
-            log.warning("文件名未包含明确需求，按推断执行。文件=%s", path.name)
-        
-        try:
-            # 【核心修改】把解析出来的 intent 传给引擎，让底层能够根据份数/颜色/单双面去构建打印参数
-            print_result = self.print_engine.execute(str(path), intent)
-            
-            if print_result["status"] == "failed":
-                self.db.log(path, intent=intent, source=source, status="failed", error=print_result["msg"])
-                delay = self.tracker.release_for_retry(key)
-                if delay > 0: log.info("%.1f 秒后重试：%s", delay, path.name)
-                else: self.db.log(path, intent=intent, source=source, status="dead", error="max retries exceeded")
+        if result.status == "failed":
+            if not result.retryable:
+                # 永久性失败（格式不支持/文件损坏等）：重试也没用，直接熔断记为 dead
+                log.error("不可重试失败，直接熔断：%s | %s", path.name, result.message)
+                self.db.log(
+                    path, intent=result.intent, source=result.source or "system",
+                    status="dead", error=f"non-retryable: {result.message}",
+                )
+                self.tracker.complete(key, fp)
                 return
-            
-            elif print_result["status"] == "fallback":
-                self.db.log(path, intent=intent, source=source, status="fallback", error=print_result["msg"])
-                log.warning("打印降级 (Fallback)：%s", print_result["msg"])
-                self.tracker.complete(key, fp); return
-                
-            log.info("打印执行结果：%s", print_result["msg"])
-            
-        except Exception as exc:
-            self.db.log(path, intent=intent, source=source, status="failed", error=str(exc))
-            self.tracker.release_for_retry(key)
+            self._schedule_retry(key, path, result)
             return
 
-        self.db.log(path, intent=intent, source=source, status="success")
+        if result.status == "cancelled":
+            log.info("订单已取消：%s", path.name)
+            self.tracker.complete(key, fp); return
+
+        if result.status == "fallback":
+            log.warning("打印降级 (Fallback)：%s", result.message)
+            self.tracker.complete(key, fp); return
+
+        if result.status == "saved":
+            log.warning("无实体打印机，已保存到桌面：%s", result.output_path)
+            self.tracker.complete(key, fp); return
+
+        log.info("打印执行结果：%s", result.message)
         self.tracker.complete(key, fp)
 
     def run_with_watchdog(self, watch_dir: Path) -> None:
@@ -781,11 +832,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--stable-timeout", type=float, default=60.0, help="等待稳定超时")
     parser.add_argument("--processed-ttl", type=float, default=86400.0, help="已处理记录TLL")
     parser.add_argument("--log-level", default="INFO", help="日志级别")
+    parser.add_argument("--printer", default=None, help="指定打印机名称（默认自动：优先系统默认打印机）")
     return parser.parse_args()
 
 
 def build_config(args: argparse.Namespace) -> Config:
     """【构建配置】将命令行参数转换为只读的 Config 对象。"""
+    printer_name = args.printer or load_user_settings().get("printer_name") or None
     return Config(
         watch_dir=Path(args.dir), ollama_host=str(args.host).rstrip("/"),
         ollama_model=args.model, ollama_vision_model=args.vision_model,
@@ -794,6 +847,7 @@ def build_config(args: argparse.Namespace) -> Config:
         poll_interval=1.0, workers=max(1, args.workers), include_existing=args.include_existing,
         processed_ttl=max(60.0, args.processed_ttl), processed_max=20000,
         log_level=args.log_level, db_path=Path(args.db_path),
+        printer_name=printer_name,
     )
 
 

@@ -1,0 +1,269 @@
+import sqlite3
+from pathlib import Path
+
+from pypdf import PdfWriter
+
+from orders import ORDER_CANCELLED, ORDER_FAILED, ORDER_PICKED, ORDER_PRINTED, OrderDB
+from pipeline import ConfirmDecision, ProcessResult, process_file
+from quote import build_quote, calc_quote, count_pdf_pages
+from settings import default_config
+from watch_print import PrintIntent, PrintLogDB
+
+
+def _make_pdf(path: Path, pages: int) -> Path:
+    writer = PdfWriter()
+    for _ in range(pages):
+        writer.add_blank_page(width=200, height=200)
+    with open(path, "wb") as f:
+        writer.write(f)
+    return path
+
+
+class FakeEngine:
+    def __init__(self, work_dir: Path, pages: int = 2, status: str = "success", mode: str = "B"):
+        self.prepared = work_dir / "prepared.pdf"
+        _make_pdf(self.prepared, pages)
+        self.status = status
+        self.mode = mode
+        self.executed = False
+        self.prepared_passed = None
+
+    def prepare_pdf(self, path):
+        return str(self.prepared)
+
+    def execute(self, path, intent, prepared_pdf=None):
+        self.executed = True
+        self.prepared_passed = prepared_pdf
+        return ProcessResult(status=self.status, mode=self.mode, message="ok")
+
+
+def test_calc_quote_pricing():
+    mono_double = calc_quote(pages=3, copies=2, color="mono", sides="double")
+    assert mono_double.sheets == 2          # ceil(3/2)
+    assert mono_double.unit_price == 0.8
+    assert mono_double.total_price == 3.2   # 0.8 × 2张 × 2份
+
+    color_single = calc_quote(pages=5, copies=1, color="color", sides="single")
+    assert color_single.sheets == 5
+    assert color_single.total_price == 10.0
+
+
+def test_build_quote_counts_pages_and_preview(tmp_path):
+    pdf_path = _make_pdf(tmp_path / "doc.pdf", 4)
+    intent = PrintIntent(need_print=True, copies=2, color="mono", sides="single")
+
+    quote = build_quote(pdf_path, intent, pdf_path, tmp_path, make_preview=False)
+    assert count_pdf_pages(pdf_path) == 4
+    assert quote.pages == 4
+    assert quote.total_price == 4.0  # 0.5 × 4页 × 2份
+    assert quote.thumbnail_path is None
+
+    preview = build_quote(pdf_path, intent, pdf_path, tmp_path, make_preview=True)
+    assert preview.thumbnail_path and Path(preview.thumbnail_path).exists()
+
+
+def test_orderdb_create_status_and_customer(tmp_path):
+    db = OrderDB(tmp_path / "orders.db")
+    intent = PrintIntent(need_print=True, copies=2, color="color", sides="double")
+    quote = calc_quote(3, 2, "color", "double")
+
+    no1 = db.create_order(
+        file_name="a.pdf", file_path="C:/a.pdf", requirement="彩印双面",
+        intent=intent, quote=quote,
+    )
+    no2 = db.create_order(
+        file_name="b.pdf", file_path="C:/b.pdf", requirement="",
+        intent=intent, quote=quote,
+    )
+    assert no1.endswith("-001") and no2.endswith("-002")
+
+    db.update_customer(no1, "张三")
+    db.set_status(no1, ORDER_PRINTED)
+    rows = db.list_orders(status=ORDER_PRINTED)
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["order_no"] == no1
+    assert row["customer"] == "张三"
+    assert row["pages"] == 3 and row["copies"] == 2
+    assert row["total_price"] == quote.total_price
+
+    db.set_status(no1, ORDER_PICKED)
+    assert db.get_order(no1)["status"] == ORDER_PICKED
+    assert db.list_orders(status=ORDER_PRINTED) == []
+    db.close()
+
+
+def test_pipeline_confirm_cancel_marks_order_cancelled(tmp_path):
+    target = tmp_path / "合同_2份_彩印_双面.pdf"
+    target.write_bytes(b"fake")
+    db_path = tmp_path / "app.db"
+    db = PrintLogDB(db_path)
+    orders = OrderDB(db_path)
+    engine = FakeEngine(tmp_path, pages=3)
+    seen = {}
+
+    def cancel_confirm(quote, order_no):
+        seen["order_no"] = order_no
+        seen["total"] = quote.total_price
+        return ConfirmDecision(False, "")
+
+    result = process_file(
+        target, default_config(db_path=db_path), engine, db,
+        confirm_callback=cancel_confirm, orders_db=orders,
+    )
+
+    assert result.status == "cancelled"
+    assert result.order_no == seen["order_no"]
+    assert result.quote.pages == 3
+    assert seen["total"] == 14.0  # 彩印双面 3.5/张 × 2张 × 2份
+    assert engine.executed is False
+    assert not engine.prepared.exists()
+
+    order = orders.get_order(result.order_no)
+    assert order["status"] == ORDER_CANCELLED
+
+    conn = sqlite3.connect(db_path)
+    conn.row_factory = sqlite3.Row
+    row = conn.execute("SELECT * FROM print_logs ORDER BY id DESC LIMIT 1").fetchone()
+    conn.close()
+    assert row["status"] == "cancelled"
+    assert row["order_no"] == result.order_no
+    orders.close()
+    db.close()
+
+
+def test_pipeline_confirm_accept_records_customer_and_printed(tmp_path):
+    target = tmp_path / "文档_1份_黑白_单面.pdf"
+    target.write_bytes(b"fake")
+    db_path = tmp_path / "app.db"
+    db = PrintLogDB(db_path)
+    orders = OrderDB(db_path)
+    engine = FakeEngine(tmp_path, pages=2, status="success", mode="B")
+
+    result = process_file(
+        target, default_config(db_path=db_path), engine, db,
+        confirm_callback=lambda quote, order_no: ConfirmDecision(True, "李四"),
+        orders_db=orders,
+    )
+
+    assert result.status == "success"
+    assert engine.executed is True
+    assert engine.prepared_passed is not None
+    assert result.quote.total_price == 1.0  # 黑白单面 0.5 × 2页 × 1份
+
+    order = orders.get_order(result.order_no)
+    assert order["status"] == ORDER_PRINTED
+    assert order["customer"] == "李四"
+
+    conn = sqlite3.connect(db_path)
+    conn.row_factory = sqlite3.Row
+    row = conn.execute("SELECT * FROM print_logs ORDER BY id DESC LIMIT 1").fetchone()
+    conn.close()
+    assert row["status"] == "success"
+    assert row["order_no"] == result.order_no
+    orders.close()
+    db.close()
+
+
+# 6. 重试幂等与永久失败（本轮稳定性修复）
+def test_orderdb_find_failed_and_reopen(tmp_path):
+    db = OrderDB(tmp_path / "orders.db")
+    intent = PrintIntent(need_print=True, copies=1, color="mono", sides="single")
+    quote = calc_quote(2, 1, "mono", "single")
+    order_no = db.create_order(
+        file_name="a.pdf", file_path="C:/a.pdf", requirement="打印", intent=intent, quote=quote,
+    )
+    db.set_status(order_no, ORDER_FAILED)
+
+    found = db.find_failed_order("C:/a.pdf", "打印")
+    assert found is not None and found["order_no"] == order_no
+    assert db.find_failed_order("C:/a.pdf", "其他需求") is None
+
+    new_quote = calc_quote(4, 2, "color", "double")
+    db.reopen_order(order_no, new_quote)
+    row = db.get_order(order_no)
+    assert row["status"] == "pending_confirm"
+    assert row["pages"] == 4 and row["copies"] == 2
+    assert row["total_price"] == new_quote.total_price
+    db.close()
+
+
+def test_pipeline_retry_reuses_failed_order(tmp_path):
+    """同文件同需求第一次失败、第二次成功时，应复用同一订单号而不是重复建单。"""
+    target = tmp_path / "合同_1份_黑白_单面.pdf"
+    target.write_bytes(b"fake")
+    db_path = tmp_path / "app.db"
+    db = PrintLogDB(db_path)
+    orders = OrderDB(db_path)
+    cfg = default_config(db_path=db_path)
+
+    first_engine = FakeEngine(tmp_path, pages=2, status="failed", mode=None)
+    first = process_file(target, cfg, first_engine, db, orders_db=orders)
+    assert first.status == "failed"
+    assert first.retryable is True
+    assert orders.get_order(first.order_no)["status"] == ORDER_FAILED
+
+    second_engine = FakeEngine(tmp_path, pages=2, status="success", mode="B")
+    second = process_file(target, cfg, second_engine, db, orders_db=orders)
+    assert second.status == "success"
+    assert second.order_no == first.order_no
+    rows = orders.list_orders(limit=10)
+    assert len(rows) == 1
+    assert rows[0]["status"] == ORDER_PRINTED
+
+    conn = sqlite3.connect(db_path)
+    logs = conn.execute("SELECT status, order_no FROM print_logs ORDER BY id").fetchall()
+    conn.close()
+    assert len(logs) == 2
+    assert {row[1] for row in logs} == {first.order_no}
+    orders.close()
+    db.close()
+
+
+def test_pipeline_prepare_failure_is_non_retryable(tmp_path):
+    """格式不支持等永久性错误应标记 retryable=False，且不创建订单。"""
+    target = tmp_path / "未知文件_1份_黑白.xyz"
+    target.write_bytes(b"fake")
+    db_path = tmp_path / "app.db"
+    db = PrintLogDB(db_path)
+
+    class BadPrepareEngine(FakeEngine):
+        def prepare_pdf(self, path):
+            raise ValueError("不支持的未知格式: .xyz")
+
+    result = process_file(
+        target, default_config(db_path=db_path), BadPrepareEngine(tmp_path), db,
+    )
+    assert result.status == "failed"
+    assert result.retryable is False
+    assert result.order_no is None
+
+    conn = sqlite3.connect(db_path)
+    tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    order_count = 0 if "orders" not in tables else conn.execute("SELECT COUNT(*) FROM orders").fetchone()[0]
+    row = conn.execute("SELECT status FROM print_logs ORDER BY id DESC LIMIT 1").fetchone()
+    conn.close()
+    assert order_count == 0
+    assert row[0] == "failed"
+    db.close()
+
+
+def test_pipeline_engine_failure_message_marks_non_retryable(tmp_path):
+    target = tmp_path / "文档_1份_黑白_单面.pdf"
+    target.write_bytes(b"fake")
+    db_path = tmp_path / "app.db"
+    db = PrintLogDB(db_path)
+    orders = OrderDB(db_path)
+
+    class CorruptEngine(FakeEngine):
+        def execute(self, path, intent, prepared_pdf=None):
+            return ProcessResult(status="failed", message="Office 转换失败: 文件损坏")
+
+    result = process_file(
+        target, default_config(db_path=db_path), CorruptEngine(tmp_path), db, orders_db=orders,
+    )
+    assert result.status == "failed"
+    assert result.retryable is False
+    assert orders.get_order(result.order_no)["status"] == ORDER_FAILED
+    orders.close()
+    db.close()

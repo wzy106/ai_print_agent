@@ -1,5 +1,21 @@
+import sqlite3
+from pathlib import Path
+
 import pytest
-from watch_print import parse_filename_intent, validate_intent, extract_json_object
+from watch_print import (
+    parse_filename_intent, validate_intent, extract_json_object, _parse_cn_number,
+    PrintLogDB, PrintIntent,
+)
+
+
+def _write_pdf(path: Path, pages: int = 1) -> Path:
+    from pypdf import PdfWriter
+    writer = PdfWriter()
+    for _ in range(pages):
+        writer.add_blank_page(width=200, height=200)
+    with open(path, "wb") as f:
+        writer.write(f)
+    return path
 
 
 # 1. 测试文件名正则解析 (Unit Test)
@@ -61,3 +77,270 @@ def test_validate_intent_fail_wrong_type():
     data = {"need_print": True, "copies": "三份", "color": "mono", "sides": "single"}
     with pytest.raises(ValueError, match="非法 copies"):
         validate_intent(data)
+
+
+# 3. 中文数字解析边界（回归测试：曾经把“一百”错误解析为 10）
+def test_parse_cn_number_hundred():
+    assert _parse_cn_number("一百") == 100
+    assert _parse_cn_number("两百") == 200
+    assert _parse_cn_number("百") == 100
+    assert _parse_cn_number("一百零五") == 105
+    assert _parse_cn_number("一百二十") == 120
+
+
+def test_parse_cn_number_tens():
+    assert _parse_cn_number("十") == 10
+    assert _parse_cn_number("十二") == 12
+    assert _parse_cn_number("二十") == 20
+    assert _parse_cn_number("三十五") == 35
+
+
+def test_parse_filename_intent_cn_hundred():
+    """文件名写“一百份”应解析为 100 份（上限截断）"""
+    intent = parse_filename_intent("报告_一百份.pdf")
+    assert intent is not None
+    assert intent.copies == 100
+
+
+# 4. 数据库迁移与共享 pipeline 回归测试（P1）
+def test_printlogdb_migrates_legacy_schema(tmp_path):
+    """旧库没有 mode/output_path/duration_ms 列时，初始化应自动补齐并可写入。"""
+    db_path = tmp_path / "legacy.db"
+    conn = sqlite3.connect(db_path)
+    conn.execute("""
+        CREATE TABLE print_logs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, file_name TEXT NOT NULL, file_path TEXT NOT NULL,
+            file_size INTEGER, suffix TEXT, need_print INTEGER NOT NULL, copies INTEGER,
+            color TEXT, sides TEXT, inferred INTEGER NOT NULL DEFAULT 0, source TEXT NOT NULL,
+            status TEXT NOT NULL, error TEXT, created_at TEXT NOT NULL
+        )
+    """)
+    conn.commit()
+    conn.close()
+
+    db = PrintLogDB(db_path)
+    intent = PrintIntent(need_print=True, copies=1, color="mono", sides="single")
+    db.log(Path("x.pdf"), intent=intent, source="filename", status="saved", mode="A", duration_ms=42)
+    db.close()
+
+    conn = sqlite3.connect(db_path)
+    conn.row_factory = sqlite3.Row
+    columns = {row["name"] for row in conn.execute("PRAGMA table_info(print_logs)")}
+    row = conn.execute("SELECT * FROM print_logs ORDER BY id DESC LIMIT 1").fetchone()
+    conn.close()
+    assert {"mode", "output_path", "duration_ms"} <= columns
+    assert row["mode"] == "A"
+    assert row["duration_ms"] == 42
+
+
+def test_process_file_records_mode_and_duration(tmp_path):
+    """共享 pipeline 应完成报价、生成订单并写入 print_logs。"""
+    from pipeline import ProcessResult, process_file
+    from settings import default_config
+
+    class FakeEngine:
+        def __init__(self):
+            self.prepared = _write_pdf(tmp_path / "prepared.pdf", pages=3)
+            self.executed = False
+
+        def prepare_pdf(self, path):
+            return str(self.prepared)
+
+        def execute(self, path, intent, prepared_pdf=None):
+            assert intent.copies == 2
+            assert intent.color == "color"
+            assert intent.sides == "double"
+            assert prepared_pdf is not None
+            self.executed = True
+            return ProcessResult(status="saved", mode="A", output_path=str(tmp_path / "out.pdf"), message="已保存到桌面")
+
+    target = tmp_path / "合同_2份_彩印_双面.pdf"
+    target.write_bytes(b"%PDF-1.4 test")
+    db_path = tmp_path / "print_logs.db"
+    db = PrintLogDB(db_path)
+    engine = FakeEngine()
+    result = process_file(target, default_config(db_path=db_path), engine, db)
+    assert result.status == "saved"
+    assert result.mode == "A"
+    assert result.output_path == str(tmp_path / "out.pdf")
+    assert engine.executed is True
+    assert result.quote is not None and result.quote.pages == 3
+    assert result.quote.total_price == 14.0  # 彩印双面 3.5/张 × 2张 × 2份
+    assert result.order_no and result.order_no.endswith("-001")
+    assert not engine.prepared.exists()  # 预转换 PDF 已清理
+    db.close()
+
+    conn = sqlite3.connect(db_path)
+    conn.row_factory = sqlite3.Row
+    row = conn.execute("SELECT * FROM print_logs ORDER BY id DESC LIMIT 1").fetchone()
+    order = conn.execute("SELECT * FROM orders ORDER BY id DESC LIMIT 1").fetchone()
+    conn.close()
+    assert row["status"] == "saved"
+    assert row["mode"] == "A"
+    assert row["output_path"] == str(tmp_path / "out.pdf")
+    assert row["duration_ms"] is not None and row["duration_ms"] >= 0
+    assert row["order_no"] == result.order_no
+    assert order["status"] == "printed"
+    assert order["total_price"] == 14.0
+
+
+# 5. FileTracker / 并发写库 / P2 行为回归测试
+def test_file_tracker_backoff_and_circuit_breaker(tmp_path):
+    from watch_print import FileTracker, MAX_FAIL_RETRIES, fingerprint_of
+
+    f = tmp_path / "a.pdf"
+    f.write_bytes(b"content")
+    key = str(f)
+    tracker = FileTracker(ttl=60.0, max_entries=10)
+
+    delays = [tracker.release_for_retry(key) for _ in range(MAX_FAIL_RETRIES)]
+
+    assert delays[:4] == [2.0, 4.0, 8.0, 16.0]
+    assert delays[-1] == -1.0  # 达到上限触发熔断
+    # 熔断后该指纹被标记为已处理，不再重复抢占
+    assert tracker.try_claim(key, fingerprint_of(f)) is False
+
+
+def test_file_tracker_dedup_by_fingerprint(tmp_path):
+    from watch_print import FileTracker, fingerprint_of
+
+    f = tmp_path / "b.pdf"
+    f.write_bytes(b"1")
+    key = str(f)
+    tracker = FileTracker(ttl=60.0, max_entries=10)
+    fp1 = fingerprint_of(f)
+
+    assert tracker.try_claim(key, fp1) is True
+    tracker.complete(key, fp1)
+    assert tracker.try_claim(key, fp1) is False  # 同指纹去重
+
+    f.write_bytes(b"2 changed content")
+    fp2 = fingerprint_of(f)
+    assert fp2 != fp1
+    assert tracker.try_claim(key, fp2) is True    # 文件变化后允许重新处理
+
+
+def test_printlogdb_concurrent_writes(tmp_path):
+    import threading
+
+    db_path = tmp_path / "concurrent.db"
+    PrintLogDB(db_path).close()
+    errors = []
+
+    def worker(idx: int):
+        try:
+            db = PrintLogDB(db_path)
+            intent = PrintIntent(need_print=True, copies=1, color="mono", sides="single")
+            for j in range(10):
+                db.log(Path(f"{idx}_{j}.pdf"), intent=intent, source="filename",
+                       status="success", mode="B", duration_ms=j)
+            db.close()
+        except Exception as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert errors == []
+    conn = sqlite3.connect(db_path)
+    count = conn.execute("SELECT COUNT(*) FROM print_logs").fetchone()[0]
+    conn.close()
+    assert count == 40
+
+
+def test_pipeline_clipboard_text_falls_back_to_llm(tmp_path, monkeypatch):
+    import watch_print
+    from pipeline import process_file
+    from print_engine import ProcessResult
+    from settings import default_config
+
+    calls = {}
+
+    def fake_analyze(requirement_text, filename, config):
+        calls["text"] = requirement_text
+        calls["filename"] = filename
+        return watch_print.PrintIntent(
+            need_print=True, copies=3, color="mono", sides="single", inferred=True,
+        )
+
+    monkeypatch.setattr(watch_print, "analyze_requirement_intent", fake_analyze)
+
+    class FakeEngine:
+        def __init__(self):
+            self.prepared = _write_pdf(tmp_path / "prepared.pdf", pages=1)
+            self.executed_intent = None
+
+        def prepare_pdf(self, path):
+            return str(self.prepared)
+
+        def execute(self, path, intent, prepared_pdf=None):
+            self.executed_intent = intent
+            return ProcessResult(status="success", mode="B", message="ok")
+
+    target = tmp_path / "photo.jpg"
+    target.write_bytes(b"fake-image")
+    db_path = tmp_path / "logs.db"
+    db = PrintLogDB(db_path)
+    engine = FakeEngine()
+    result = process_file(
+        target, default_config(db_path=db_path), engine, db,
+        requirement_text="弄三张出来",
+    )
+    db.close()
+
+    assert result.status == "success"
+    assert result.source == "clipboard_ollama"
+    assert calls == {"text": "弄三张出来", "filename": "photo.jpg"}
+    assert engine.executed_intent is not None and engine.executed_intent.copies == 3
+
+
+def test_suffix_whitelist_single_source():
+    """格式白名单应由 settings 统一提供，watch_print / quote 不再各自维护副本。"""
+    import quote as quote_module
+    import settings
+    import watch_print as wp
+
+    assert wp.IMAGE_SUFFIXES is settings.IMAGE_SUFFIXES
+    assert quote_module.IMAGE_SUFFIXES is settings.IMAGE_SUFFIXES
+    assert wp.TEXT_PREVIEW_SUFFIXES is settings.TEXT_SUFFIXES
+    assert {".gif", ".tiff", ".txt"} <= settings.SUPPORTED_SUFFIXES
+
+
+def test_watch_service_non_retryable_failure_goes_dead(tmp_path):
+    """不可重试失败应直接熔断记为 dead，且同指纹不再被抢占。"""
+    from pipeline import ProcessResult
+    from settings import default_config
+    from watch_print import WatchService, fingerprint_of, normalize_path
+
+    watch_dir = tmp_path / "watch"
+    watch_dir.mkdir()
+    target = watch_dir / "合同_1份_黑白.pdf"
+    target.write_bytes(b"fake")
+    prepared = _write_pdf(tmp_path / "prepared.pdf", pages=1)
+
+    class PermanentFailEngine:
+        def prepare_pdf(self, path):
+            return str(prepared)
+
+        def execute(self, path, intent, prepared_pdf=None):
+            return ProcessResult(status="failed", message="不支持的未知格式: .pdf", retryable=False)
+
+    cfg = default_config(watch_dir=watch_dir, db_path=tmp_path / "app.db", stable_seconds=0.2)
+    service = WatchService(cfg)
+    service.print_engine = PermanentFailEngine()
+    key = normalize_path(target)
+    fp = fingerprint_of(target)
+    assert service.tracker.try_claim(key, fp) is True
+
+    service._handle_claimed(key, target)
+
+    conn = sqlite3.connect(tmp_path / "app.db")
+    rows = conn.execute("SELECT status, error FROM print_logs ORDER BY id").fetchall()
+    conn.close()
+    assert any(status == "dead" and "non-retryable" in (error or "") for status, error in rows)
+    # 熔断后同指纹不再允许重新抢占（不进入重试循环）
+    assert service.tracker.try_claim(key, fp) is False
+    service.close()

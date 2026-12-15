@@ -14,8 +14,15 @@ env/
 *.db-wal
 
 # 日志和临时文件
+logs/
 *.log
 .DS_Store
+
+# 打包产物与用户本地设置（本机路径/打印机，不入库）
+build/
+dist/
+*.spec
+settings.json
 Thumbs.db
 
 # 监控目录测试用的临时截图（如果你项目里有放测试图的文件夹）

@@ -7,6 +7,10 @@ pywin32>=306
 # 图像处理与 PDF 转换 (print_engine.py)
 Pillow>=10.0.0
 
+# PDF 页数统计与预览渲染 (quote.py)
+pypdf>=4.0.0
+pypdfium2>=4.0.0
+
 # 桌面悬浮窗 GUI (floating_window.py)
 PyQt5>=5.15.9
 

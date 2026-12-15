@@ -3,22 +3,102 @@ import uuid
 import shutil
 import logging
 import subprocess
+import threading
 import win32print
 import win32com.client
+import pythoncom  # 必须导入，用于在子线程中初始化和注销 COM 组件
 from pathlib import Path
 from datetime import datetime
-from PIL import Image
+from PIL import Image, ImageDraw, ImageFont
+
+from pipeline import ProcessResult
+from settings import IMAGE_SUFFIXES, OFFICE_SUFFIXES, TEXT_SUFFIXES
 
 # ==========================================
 # 日志与全局配置
 # ==========================================
 log = logging.getLogger("print_engine")
 
-def _get_real_desktop_path() -> Path:
+
+def _disable_macros(app) -> None:
+    """【安全加固】打开客户文档前强制禁用宏（msoAutomationSecurityForceDisable = 3）。"""
+    try:
+        app.AutomationSecurity = 3
+    except Exception:
+        pass
+
+
+def _find_text_font(size: int = 28):
+    """寻找可用的中文 TrueType 字体（Windows 常见字体优先）。"""
+    windir = os.environ.get("WINDIR", r"C:\Windows")
+    candidates = [
+        Path(windir) / "Fonts" / "msyh.ttc",
+        Path(windir) / "Fonts" / "simhei.ttf",
+        Path(windir) / "Fonts" / "simsun.ttc",
+        Path(windir) / "Fonts" / "arial.ttf",
+    ]
+    for path in candidates:
+        if path.exists():
+            try:
+                return ImageFont.truetype(str(path), size)
+            except OSError:
+                continue
+    return None
+
+
+class _InterProcessLock:
+    """【跨进程互斥】进程内用 threading.Lock，跨进程用 Windows 命名互斥量。
+
+    同一登录会话内的 GUI 与后台监控进程共享同一个命名互斥量，保证任意时刻只有一个进程在操作
+    Office COM 与打印机；非 Windows 或缺少 pywin32 时自动退化为进程内锁。
     """
+    def __init__(self, name: str = "Local\\AIPrintShop_PrintMutex", timeout_ms: int = 5 * 60 * 1000):
+        self._name = name
+        self._timeout_ms = timeout_ms
+        self._thread_lock = threading.Lock()
+        self._handle = None
+
+    def __enter__(self):
+        self._thread_lock.acquire()
+        try:
+            import win32api
+            import win32event
+        except ImportError:
+            return self
+        try:
+            self._handle = win32event.CreateMutex(None, False, self._name)
+            result = win32event.WaitForSingleObject(self._handle, self._timeout_ms)
+            if result not in (win32event.WAIT_OBJECT_0, win32event.WAIT_ABANDONED):
+                raise TimeoutError("等待其他进程释放打印互斥量超时")
+        except Exception:
+            if self._handle is not None:
+                try:
+                    win32api.CloseHandle(self._handle)
+                except Exception:
+                    pass
+                self._handle = None
+            self._thread_lock.release()
+            raise
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        if self._handle is not None:
+            try:
+                import win32api
+                import win32event
+                win32event.ReleaseMutex(self._handle)
+                win32api.CloseHandle(self._handle)
+            except Exception:
+                pass
+            self._handle = None
+        self._thread_lock.release()
+        return False
+
+def _get_real_desktop_path() -> Path:
+    r"""
     【作用】获取真实的桌面路径。
-    【为什么】Windows 如果开启了 OneDrive 同步，桌面路径会变成 C:\Users\xxx\OneDrive\Desktop。
-    直接写死 ~/Desktop 会导致文件复制失败，必须查注册表。
+    【避坑点】Windows 如果开启了 OneDrive 同步，桌面路径会变成 C:\Users\xxx\OneDrive\Desktop。
+    直接写死 ~/Desktop 会导致文件复制失败，必须去查 Windows 的注册表。
     """
     try:
         import winreg
@@ -29,40 +109,71 @@ def _get_real_desktop_path() -> Path:
             value, _ = winreg.QueryValueEx(key, "Desktop")
             return Path(os.path.expandvars(value))
     except Exception:
-        # 兜底方案：读注册表失败则返回默认路径
+        # 兜底方案：如果读注册表失败，则返回默认的桌面路径
         return Path(os.path.expanduser("~")) / "Desktop"
 
 
 class PrintEngine:
     """
-    【核心类】双轨制打印引擎。
-    核心职责：统一格式转 PDF -> 环境探测 -> 模式 A（降级存桌面）/ 模式 B（真实打印）。
+    【核心引擎类】双轨制打印引擎。
+    核心职责：
+    1. 统一格式归一化：把图片、Word、Excel、PPT 全转成临时 PDF。
+    2. 环境探测：判断是否有实体打印机、是否有 SumatraPDF。
+    3. 双轨执行：模式 A（无实体机降级存桌面） / 模式 B（真实静默打印）。
+    4. 阶梯降级：当硬件不支持彩印/双面时，逐级降级重试。
     """
-    def __init__(self):
-        # 1. 初始化真实桌面路径
+    def __init__(self, preferred_printer: str | None = None):
+        # 0. 用户指定的打印机（优先级高于系统默认打印机）
+        self.preferred_printer = preferred_printer or None
+
+        # 1. 初始化真实桌面路径（用于模式 A 的降级输出）
         self.desktop_path = _get_real_desktop_path()
         
-        # 2. 初始化临时文件夹（存放转换后的中间 PDF）
+        # 2. 初始化临时文件夹（用于存放统一转换后的中间 PDF）
         self.temp_dir = Path(os.environ.get("TEMP", "C:\\Temp")) / "AI_Print_Temp"
         self.temp_dir.mkdir(parents=True, exist_ok=True)
 
-        # 3. 虚拟打印机黑名单（用于区分实体机和虚拟打印机）
+        # 3. 虚拟打印机黑名单（用于区分实体机和虚拟打印机，防止把 PDF 虚拟打印机当成实体机）
         self.virtual_printer_keywords = ["PDF", "XPS", "OneNote", "Fax", "虚拟"]
 
-        # 4. 寻找 SumatraPDF 的安装路径（模式 B 静默打印的必备工具）
+        # 4. 寻找 SumatraPDF 的安装路径（模式 B 真实静默打印的必备工具）
         self.sumatra_path = self._find_sumatra()
+
+        # 5. 进程内 + 跨进程互斥锁：串行化 Office COM 转换与真实打印，避免多线程/多进程冲突
+        self._lock = _InterProcessLock()
+
+    def set_preferred_printer(self, printer_name: str | None) -> None:
+        """更新用户指定的打印机（None 表示自动：优先系统默认打印机）。"""
+        self.preferred_printer = printer_name or None
 
     # ==========================================
     # 第一层：环境探测
     # ==========================================
+    def _is_virtual_printer(self, printer_name: str) -> bool:
+        """判断打印机名是否命中虚拟打印机黑名单。"""
+        return any(keyword.lower() in printer_name.lower() for keyword in self.virtual_printer_keywords)
+
     def _probe_physical_printer(self) -> str | None:
-        """【探测实体打印机】枚举系统打印机，过滤掉黑名单里的虚拟打印机，返回第一个实体机名字。"""
+        """【探测实体打印机】优先用户指定打印机 → 系统默认打印机 → 枚举本地+网络打印机过滤虚拟打印机。"""
+        if self.preferred_printer and not self._is_virtual_printer(self.preferred_printer):
+            log.info(f"[Engine] 使用设置指定的打印机: {self.preferred_printer}")
+            return self.preferred_printer
+
         try:
-            printers = win32print.EnumPrinters(2)
+            default_name = win32print.GetDefaultPrinter()
+            if default_name and not self._is_virtual_printer(default_name):
+                log.info(f"[Engine] 使用系统默认打印机: {default_name}")
+                return default_name
+        except Exception as e:
+            log.debug(f"[Engine] 获取默认打印机失败，回退枚举: {e}")
+
+        try:
+            # PRINTER_ENUM_LOCAL(2) | PRINTER_ENUM_CONNECTIONS(4)：同时覆盖本地与网络打印机
+            flags = getattr(win32print, "PRINTER_ENUM_LOCAL", 2) | getattr(win32print, "PRINTER_ENUM_CONNECTIONS", 4)
+            printers = win32print.EnumPrinters(flags)
             for p in printers:
                 printer_name = p[2]
-                # 如果名字里不包含虚拟打印机的关键字，认为是实体机
-                if not any(keyword.lower() in printer_name.lower() for keyword in self.virtual_printer_keywords):
+                if not self._is_virtual_printer(printer_name):
                     log.info(f"[Engine] 探测到可用实体打印机: {printer_name}")
                     return printer_name
         except Exception as e:
@@ -70,7 +181,7 @@ class PrintEngine:
         return None
 
     def _find_sumatra(self) -> str | None:
-        """【寻找 SumatraPDF】在常见的安装路径下寻找这个极简的 PDF 阅读器（支持静默打印）。"""
+        """【寻找 SumatraPDF】在常见的安装路径下寻找这个极简的 PDF 阅读器（支持完美的命令行静默打印）。"""
         common_paths = [
             r"C:\Program Files\SumatraPDF\SumatraPDF.exe",
             r"C:\Program Files (x86)\SumatraPDF\SumatraPDF.exe",
@@ -85,13 +196,70 @@ class PrintEngine:
     # 第二层：统一格式归一化（全部转为 PDF）
     # ==========================================
     def _img_to_pdf(self, img_path: str, out_pdf_path: str):
-        """【图片转 PDF】利用 Pillow 库，将图片静默渲染为 PDF 格式。"""
+        """【图片转 PDF】利用 Pillow 库，将图片静默渲染为 PDF 格式（支持 jpg/png/bmp/webp/gif/tiff）。"""
         log.info(f"[Normalize] 正在将图片转换为 PDF: {Path(img_path).name}")
         with Image.open(img_path) as img:
-            # PDF 不支持透明通道（RGBA），必须转为 RGB
-            if img.mode in ("RGBA", "P"):
+            # 坑点：PDF 不支持透明通道（RGBA），如果是 PNG 必须强制转为 RGB
+            if img.mode in ("RGBA", "P", "LA", "CMYK"):
                 img = img.convert("RGB")
             img.save(out_pdf_path, "PDF", resolution=100.0)
+
+    def _text_to_pdf(self, text_path: str, out_pdf_path: str):
+        """【文本转 PDF】读取纯文本/日志/网页源码，按 A4 分页渲染为 PDF（支持中文）。"""
+        log.info(f"[Normalize] 正在将文本转换为 PDF: {Path(text_path).name}")
+        data = Path(text_path).read_bytes()
+        text = None
+        for encoding in ("utf-8-sig", "utf-8", "gbk", "gb18030"):
+            try:
+                text = data.decode(encoding)
+                break
+            except UnicodeDecodeError:
+                continue
+        if text is None:
+            text = data.decode("utf-8", errors="ignore")
+
+        font = _find_text_font(28)
+        if font is None:
+            raise ValueError("未找到可用字体，无法将文本转换为 PDF")
+        scratch = Image.new("RGB", (10, 10), "white")
+        draw = ImageDraw.Draw(scratch)
+
+        page_w, page_h = 1240, 1754  # A4 @ 150 DPI
+        margin, line_h = 80, 42
+        max_width = page_w - margin * 2
+        max_lines = (page_h - margin * 2) // line_h
+        max_pages = 500
+
+        lines: list[str] = []
+        for raw_line in (text.replace("\t", "    ").splitlines() or [""]):
+            if not raw_line:
+                lines.append("")
+                continue
+            current = ""
+            for ch in raw_line:
+                if draw.textlength(current + ch, font=font) > max_width:
+                    lines.append(current)
+                    current = ch
+                else:
+                    current += ch
+            lines.append(current)
+        if not lines:
+            lines = [""]
+
+        page_count = (len(lines) + max_lines - 1) // max_lines
+        if page_count > max_pages:
+            raise ValueError(f"文本过长（超过 {max_pages} 页上限），无法转换")
+
+        pages: list[Image.Image] = []
+        for page_idx in range(page_count):
+            img = Image.new("RGB", (page_w, page_h), "white")
+            d = ImageDraw.Draw(img)
+            chunk = lines[page_idx * max_lines:(page_idx + 1) * max_lines]
+            for i, line in enumerate(chunk):
+                d.text((margin, margin + i * line_h), line, fill=(0, 0, 0), font=font)
+            pages.append(img)
+
+        pages[0].save(out_pdf_path, "PDF", resolution=150.0, save_all=True, append_images=pages[1:])
 
     def _office_to_pdf(self, office_path: str, out_pdf_path: str):
         """
@@ -106,36 +274,43 @@ class PrintEngine:
 
         try:
             if ext in [".docx", ".doc"]:
-                # Word 专属接口
+                # 【Word 专属接口】调用 Word.Application
                 app = win32com.client.Dispatch("Word.Application")
-                app.Visible = False
-                app.DisplayAlerts = False
+                app.Visible = False       # 隐藏窗口
+                app.DisplayAlerts = False # 禁止弹窗
+                _disable_macros(app)      # 禁止文档宏
                 doc = app.Documents.Open(abs_in)
-                doc.SaveAs(abs_out, FileFormat=17) # 17 代表 PDF 格式
+                doc.SaveAs(abs_out, FileFormat=17) # 17 是 Word 专属的 PDF 格式常量
                 doc.Close(False)
 
             elif ext in [".xlsx", ".xls"]:
-                # Excel 专属接口
+                # 【Excel 专属接口】调用 Excel.Application
                 app = win32com.client.Dispatch("Excel.Application")
                 app.Visible = False
                 app.DisplayAlerts = False
+                _disable_macros(app)
                 wb = app.Workbooks.Open(abs_in)
                 
                 # 【排版优化】自动将所有列缩放到一页宽，防止打印出来被切断
-                sheet = wb.ActiveSheet
-                sheet.PageSetup.Zoom = False
-                sheet.PageSetup.FitToPagesWide = 1
-                sheet.PageSetup.FitToPagesTall = False
+                # 加入 try-except 防止因电脑没有默认打印机导致 PageSetup 报错崩溃
+                try:
+                    sheet = wb.ActiveSheet
+                    sheet.PageSetup.Zoom = False
+                    sheet.PageSetup.FitToPagesWide = 1
+                    sheet.PageSetup.FitToPagesTall = False
+                except Exception as setup_err:
+                    log.warning(f"[Normalize] Excel 排版自动缩放设置失败，将按默认排版输出: {setup_err}")
                 
-                wb.ExportAsFixedFormat(0, abs_out) # 0 代表 PDF 格式
+                wb.ExportAsFixedFormat(0, abs_out) # 0 是 Excel 专属的 PDF 格式常量
                 wb.Close(False)
 
             elif ext in [".pptx", ".ppt"]:
-                # PPT 专属接口
+                # 【PPT 专属接口】调用 PowerPoint.Application
                 app = win32com.client.Dispatch("PowerPoint.Application")
-                # PPT 坑爹点：不能用 Visible=False，必须用 WithWindow=False
+                _disable_macros(app)
+                # 坑点：PPT 不允许 Visible=False，必须用 WithWindow=False
                 pres = app.Presentations.Open(abs_in, WithWindow=False)
-                pres.SaveAs(abs_out, 32) # 32 代表 PDF 格式
+                pres.SaveAs(abs_out, 32) # 32 是 PPT 专属的 PDF 格式常量
                 pres.Close()
 
             else:
@@ -146,7 +321,7 @@ class PrintEngine:
             log.error(f"[Normalize] Office 转换失败: {e}")
             raise RuntimeError(f"Office 转换失败 ({ext}): {e}")
         finally:
-            # 必须确保后台进程被彻底杀掉，防止僵尸进程占用文件或内存
+            # 【极其重要】必须确保后台进程被彻底杀掉，防止产生幽灵进程占用文件或内存
             if app is not None:
                 try:
                     app.Quit()
@@ -157,12 +332,14 @@ class PrintEngine:
         """【统一路由】将所有支持的文件，变成临时目录里的一个 PDF 文件。"""
         ext = Path(file_path).suffix.lower()
         
-        # 使用 uuid 生成临时文件名，防止多线程同一秒处理时产生覆盖冲突
+        # 使用 uuid 生成随机临时文件名，防止多线程在同一秒处理时产生覆盖冲突
         temp_pdf_path = str(self.temp_dir / f"temp_{uuid.uuid4().hex[:8]}.pdf")
 
-        if ext in [".jpg", ".jpeg", ".png", ".bmp", ".webp"]:
+        if ext in IMAGE_SUFFIXES:
             self._img_to_pdf(file_path, temp_pdf_path)
-        elif ext in [".docx", ".doc", ".xlsx", ".xls", ".pptx", ".ppt"]:
+        elif ext in TEXT_SUFFIXES:
+            self._text_to_pdf(file_path, temp_pdf_path)
+        elif ext in OFFICE_SUFFIXES:
             self._office_to_pdf(file_path, temp_pdf_path)
         elif ext == ".pdf":
             # PDF 本身就是最终格式，直接复制透传
@@ -176,8 +353,8 @@ class PrintEngine:
     # 第三层：双轨执行与降级兜底
     # ==========================================
     def _fallback_to_desktop(self, temp_pdf: str, is_fallback: bool = False) -> str:
-        """【模式 A】将 PDF 复制到桌面保存，文件名带时间戳。"""
-        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        """【模式 A】将 PDF 复制到桌面保存，文件名带微秒时间戳防同秒覆盖。"""
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
         desktop_pdf = str(self.desktop_path / f"print_{timestamp}.pdf")
         shutil.copy2(temp_pdf, desktop_pdf)
         
@@ -187,75 +364,141 @@ class PrintEngine:
             log.info(f"[Mode A] ✅ 无实体打印机，已降级保存至桌面: {desktop_pdf}")
         return desktop_pdf
 
-    def execute(self, file_path: str, intent=None) -> dict:
+    def execute(self, file_path: str, intent=None, prepared_pdf: str | None = None) -> ProcessResult:
+        """【核心主入口】加互斥锁，串行化 Office COM 转换与真实打印。
+
+        :param prepared_pdf: prepare_pdf() 预转换得到的临时 PDF 路径；传入时跳过重复转换并直接复用，
+                             执行结束后由引擎负责清理该临时文件。
         """
-        【核心主入口】由外部的 ParseWorker 线程调用。
+        with self._lock:
+            return self._execute_unlocked(file_path, intent, prepared_pdf)
+
+    def prepare_pdf(self, file_path: str) -> str:
+        """【预转换】把文件统一转为临时 PDF 并返回路径，供报价/预览/打印复用。"""
+        log.info(f"[Prepare] 预处理文件: {Path(file_path).name}")
+        pythoncom.CoInitialize()
+        try:
+            with self._lock:
+                return self._normalize(file_path)
+        finally:
+            pythoncom.CoUninitialize()
+
+    def _execute_unlocked(self, file_path: str, intent=None, prepared_pdf: str | None = None) -> ProcessResult:
+        """
+        【核心执行体】由 execute 在持锁状态下调用。
         :param file_path: 待打印/处理的文件路径
         :param intent: 解析出的打印意图对象 (包含 copies, color, sides)
-        :return: dict 包含状态 (status)、模式 (mode)、路径 (path) 和提示信息 (msg)
+        :param prepared_pdf: 已预转换的临时 PDF（可选）
+        :return: ProcessResult 统一结果模型
         """
         log.info(f"========== 开始处理: {Path(file_path).name} ==========")
-        temp_pdf = None
+        temp_pdf = prepared_pdf
+
+        # 【核心修复】无论调用方（GUI还是后台）是否初始化了 COM，引擎内部先自我兜底
+        # 否则在子线程中调用 Office 必定报 (-2147221008, '尚未调用 CoInitialize。')
+        pythoncom.CoInitialize()
 
         try:
-            # 1. 格式归一化（万物皆可转 PDF）
-            temp_pdf = self._normalize(file_path)
+            # 1. 格式归一化（万物皆可转 PDF）；调用方已预转换时直接复用
+            if temp_pdf is None:
+                temp_pdf = self._normalize(file_path)
 
             # 2. 探测实体机
             physical_printer = self._probe_physical_printer()
 
-            # 3. 策略分轨：如果没有实体机，或者没装 SumatraPDF，直接走模式 A
+            # 3. 策略分轨：如果没有实体机，或者没装 SumatraPDF，直接走模式 A (降级存桌面)
             if not physical_printer or not self.sumatra_path:
                 if physical_printer and not self.sumatra_path:
                     log.warning(f"[Engine] 发现实体机，但未安装 SumatraPDF，无法静默打印，降级到模式 A。")
                 
                 final_path = self._fallback_to_desktop(temp_pdf, is_fallback=False)
-                return {"status": "success", "mode": "A", "path": final_path, "msg": "已降级保存到桌面"}
+                return ProcessResult(
+                    status="saved", mode="A", output_path=final_path,
+                    message="已保存到桌面（未连接实体打印机或缺少 SumatraPDF）",
+                )
 
-            # 4. 模式 B：真实静默打印
+            # 4. 进入模式 B（真实静默打印）
             try:
                 log.info(f"[Mode B] 正在发送 PDF 到实体打印机 ({physical_printer})...")
                 
-                # 【核心修改】解析 intent 中的参数，拼装 SumatraPDF 支持的打印指令
-                if intent:
-                    copies = intent.copies
-                    # 颜色：SumatraPDF 识别的参数是 color 或 monochrome
-                    color_arg = "color" if intent.color == "color" else "monochrome"
-                    # 单双面：SumatraPDF 识别的参数是 duplex(双面) 或 simplex(单面)
-                    sides_arg = "duplex" if intent.sides == "double" else "simplex"
-                    
-                    # 组合参数，例如："2x, color, duplex"
-                    print_settings = f"{copies}x, {color_arg}, {sides_arg}"
+                # 提取原始参数
+                copies = intent.copies if intent else 1
+                color_arg = "color" if intent and intent.color == "color" else "monochrome"
+                sides_arg = "duplex" if intent and intent.sides == "double" else "simplex"
+                
+                # 【阶梯降级策略】构建从最理想 -> 到最基础的尝试列表
+                attempts = []
+                if color_arg == "color" and sides_arg == "duplex":
+                    attempts = [
+                        f"{copies}x,color,duplex",      # 阶梯 1：彩印 + 双面
+                        f"{copies}x,monochrome,duplex", # 阶梯 2：黑白 + 双面
+                        f"{copies}x,monochrome,simplex" # 阶梯 3：黑白 + 单面
+                    ]
+                elif color_arg == "color" and sides_arg == "simplex":
+                    attempts = [
+                        f"{copies}x,color,simplex",     # 阶梯 1：彩印 + 单面
+                        f"{copies}x,monochrome,simplex" # 阶梯 2：黑白 + 单面
+                    ]
+                elif color_arg == "monochrome" and sides_arg == "duplex":
+                    attempts = [
+                        f"{copies}x,monochrome,duplex", # 阶梯 1：黑白 + 双面
+                        f"{copies}x,monochrome,simplex" # 阶梯 2：黑白 + 单面
+                    ]
                 else:
-                    # 如果没有传 intent，给一个默认的安全参数
-                    print_settings = "1x, monochrome, simplex"
+                    attempts = [f"{copies}x,monochrome,simplex"]
 
-                cmd = [
-                    self.sumatra_path,
-                    "-print-to", physical_printer,
-                    "-print-settings", print_settings,  # 将份数、颜色、单双面下发给底层
-                    "-silent",
-                    temp_pdf
-                ]
+                last_error = None
                 
-                # 调用命令行执行打印，设置 30 秒超时，防止打印机卡死导致程序挂起
-                result = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
-                
-                if result.returncode != 0:
-                    raise RuntimeError(f"SumatraPDF 返回错误码: {result.returncode}, 信息: {result.stderr}")
+                # 遍历阶梯尝试打印
+                for i, print_settings in enumerate(attempts):
+                    try:
+                        if i > 0:
+                            log.warning(f"[Mode B Fallback] 尝试降级打印配置: {print_settings}")
+                            
+                        cmd = [
+                            self.sumatra_path,
+                            "-print-to", physical_printer,
+                            "-print-settings", print_settings,  # 下发参数
+                            "-silent",
+                            temp_pdf
+                        ]
+                        
+                        result = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+                        
+                        if result.returncode != 0:
+                            raise RuntimeError(f"错误码 {result.returncode}: {result.stderr}")
+                        
+                        # 如果成功了
+                        if i == 0:
+                            log.info(f"[Mode B] ✅ 按原需求成功出纸！")
+                            return ProcessResult(status="success", mode="B", message="已发送至打印机出纸")
+                        else:
+                            log.warning(f"[Mode B Fallback] ⚠️ 硬件不支持原需求，已自动降级为 [{print_settings}] 出纸。")
+                            return ProcessResult(
+                                status="fallback", mode="B->B",
+                                message=f"硬件能力受限，已降级为 {print_settings} 打印",
+                            )
+                            
+                    except Exception as e:
+                        last_error = e
+                        log.warning(f"[Mode B Error] 配置 [{print_settings}] 打印失败: {e}")
+                        # 继续循环，尝试下一个更低的阶梯
 
-                log.info(f"[Mode B] ✅ 成功发送到打印机出纸！")
-                return {"status": "success", "mode": "B", "path": None, "msg": "已发送至打印机出纸"}
+                # 如果所有阶梯都失败了，抛出最后的异常进入终极兜底
+                raise RuntimeError(f"所有阶梯降级尝试均失败，最后错误: {last_error}")
 
-            except Exception as print_error:
-                # 如果模式 B 报错（如卡纸、离线、硬件不支持），立即触发降级兜底
-                log.error(f"[Mode B Error] 打印失败: {print_error}")
+            except Exception as final_error:
+                # 【终极兜底】打印彻底失败，存桌面保底
+                log.error(f"[Mode B Error] 打印彻底失败: {final_error}")
                 final_path = self._fallback_to_desktop(temp_pdf, is_fallback=True)
-                return {"status": "fallback", "mode": "B->A", "path": final_path, "msg": "打印机异常，已降级保存到桌面"}
+                return ProcessResult(
+                    status="fallback", mode="B->A", output_path=final_path,
+                    message="打印机严重异常，已降级保存到桌面",
+                )
 
         except Exception as e:
             log.error(f"[Error] 处理严重失败: {e}")
-            return {"status": "failed", "msg": str(e)}
+            return ProcessResult(status="failed", message=str(e))
             
         finally:
             # 5. 无论成功、失败还是降级，最后必须清理掉临时文件
@@ -265,3 +508,6 @@ class PrintEngine:
                     log.info(f"[Cleanup] 临时文件已清理")
                 except OSError:
                     pass
+            
+            # 【核心修复】引擎退出前必须反初始化 COM 组件，释放资源防止内存泄漏
+            pythoncom.CoUninitialize()
