@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import json
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 # 项目根目录（以本文件位置为基准，避免启动目录不同导致数据库/日志路径漂移）
@@ -33,6 +33,14 @@ PRICE_PER_SHEET = {
     ("color", "double"): 3.5,
 }
 
+# settings.json 中价格字段名与 (color, sides) 的映射
+PRICE_KEYS = {
+    ("mono", "single"): "mono_single",
+    ("mono", "double"): "mono_double",
+    ("color", "single"): "color_single",
+    ("color", "double"): "color_double",
+}
+
 # 日志 source 取值
 SOURCE_FILENAME = "filename"
 SOURCE_OLLAMA_TEXT = "ollama_text"
@@ -55,6 +63,49 @@ def save_user_settings(data: dict) -> None:
     SETTINGS_FILE.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
+def parse_price_table(raw: object) -> dict[tuple[str, str], float]:
+    """把 settings.json 的 prices 字典解析为 {(color, sides): 单价}，非法值回退默认价。"""
+    table = dict(PRICE_PER_SHEET)
+    if not isinstance(raw, dict):
+        return table
+    for key, value in raw.items():
+        # 同时兼容 "mono_single" 与嵌套写法 {"mono": {"single": 0.5}}
+        if isinstance(key, tuple) and len(key) == 2:
+            pair = (str(key[0]), str(key[1]))
+        elif isinstance(key, str) and "_" in key:
+            color, _, sides = key.partition("_")
+            pair = (color, sides)
+        elif isinstance(key, str) and isinstance(value, dict):
+            for sides_key, sub_value in value.items():
+                pair = (key, str(sides_key))
+                _apply_price(table, pair, sub_value)
+            continue
+        else:
+            continue
+        resolved = value if pair in PRICE_PER_SHEET else None
+        if resolved is not None:
+            _apply_price(table, pair, resolved)
+    return table
+
+
+def _apply_price(table: dict[tuple[str, str], float], pair: tuple[str, str], value: object) -> None:
+    if pair not in PRICE_PER_SHEET:
+        return
+    if isinstance(value, bool):
+        return
+    try:
+        price = float(value)
+    except (TypeError, ValueError):
+        return
+    if price >= 0:
+        table[pair] = round(price, 4)
+
+
+def load_price_table() -> dict[tuple[str, str], float]:
+    """读取报价表：默认价叠加 settings.json 中的用户自定义价格。"""
+    return parse_price_table(load_user_settings().get("prices"))
+
+
 @dataclass(frozen=True)
 class Config:
     """【配置类】保存全局运行参数，实例化后不可更改（frozen=True）。"""
@@ -74,6 +125,7 @@ class Config:
     log_level: str
     db_path: Path
     printer_name: str | None = None
+    prices: dict[tuple[str, str], float] = field(default_factory=lambda: dict(PRICE_PER_SHEET))
 
 
 def default_config(**overrides) -> Config:
@@ -98,6 +150,7 @@ def default_config(**overrides) -> Config:
         log_level="INFO",
         db_path=Path(DEFAULT_DB_PATH),
         printer_name=None,
+        prices=load_price_table(),
     )
     user = load_user_settings()
     if user.get("watch_dir"):

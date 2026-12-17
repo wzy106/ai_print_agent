@@ -8,9 +8,12 @@
     python check_db.py --stats              # 按状态/模式/耗时 + 订单汇总统计
     python check_db.py --orders             # 查看订单台账
     python check_db.py --orders --order-status printed
+    python check_db.py --daily              # 今日对账日报
+    python check_db.py --daily 2026-12-15   # 指定日期对账日报
 """
 import argparse
 import sqlite3
+from datetime import datetime
 from pathlib import Path
 
 from orders import ORDER_STATUS_LABELS
@@ -75,6 +78,17 @@ def print_stats(conn: sqlite3.Connection) -> None:
             for row in order_rows:
                 label = ORDER_STATUS_LABELS.get(row["status"], row["status"])
                 print(f"  {label:<10} {row['total']} 单 | 金额 ¥{row['amount']:.2f}")
+            order_cols = {row["name"] for row in conn.execute("PRAGMA table_info(orders)")}
+            if "paid" in order_cols:
+                money = conn.execute(
+                    "SELECT COALESCE(SUM(CASE WHEN paid = 1 THEN total_price ELSE 0 END), 0) AS paid, "
+                    "COALESCE(SUM(CASE WHEN paid = 0 AND status IN ('printed', 'picked') "
+                    "THEN total_price ELSE 0 END), 0) AS unpaid FROM orders"
+                ).fetchone()
+                print(
+                    f"收款汇总: 已收 ¥{money['paid']:.2f} | 待收 ¥{money['unpaid']:.2f} "
+                    f"| 应收 ¥{money['paid'] + money['unpaid']:.2f}"
+                )
 
 
 def print_orders(conn: sqlite3.Connection, limit: int, status: str | None) -> None:
@@ -97,15 +111,75 @@ def print_orders(conn: sqlite3.Connection, limit: int, status: str | None) -> No
 
     columns = (
         "order_no", "customer", "file_name", "pages", "copies", "color", "sides",
-        "sheets", "unit_price", "total_price", "status", "requirement", "created_at", "updated_at",
+        "sheets", "unit_price", "total_price", "status", "paid", "paid_at", "requirement",
+        "created_at", "updated_at",
     )
     for row in rows:
+        keys = row.keys()
         print("-" * 60)
         for col in columns:
+            if col not in keys:
+                continue
             value = row[col]
             if col == "status":
                 value = f"{value} ({ORDER_STATUS_LABELS.get(value, value)})"
+            elif col == "paid":
+                value = "已收款" if value else "未收款"
             print(f"{col}: {value}")
+
+
+def print_daily(conn: sqlite3.Connection, date: str) -> None:
+    """按日期打印对账日报：订单数量/金额/收款情况 + 日志状态分布。"""
+    print(f"=== 日报 {date} ===")
+    prefix = f"{date}%"
+    tables = {row["name"] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+
+    if "orders" in tables:
+        order_cols = {row["name"] for row in conn.execute("PRAGMA table_info(orders)")}
+        rows = conn.execute(
+            "SELECT status, COUNT(*) AS total, COALESCE(SUM(total_price), 0) AS amount "
+            "FROM orders WHERE created_at LIKE ? GROUP BY status ORDER BY total DESC",
+            (prefix,),
+        ).fetchall()
+        if not rows:
+            print("当日无订单。")
+        else:
+            count = sum(row["total"] for row in rows)
+            amount = sum(row["amount"] for row in rows)
+            print(f"当日订单: {count} 单 | 合计金额 ¥{amount:.2f}")
+            for row in rows:
+                label = ORDER_STATUS_LABELS.get(row["status"], row["status"])
+                print(f"  {label:<10} {row['total']} 单 | 金额 ¥{row['amount']:.2f}")
+        if "paid" in order_cols:
+            money = conn.execute(
+                "SELECT "
+                "COALESCE(SUM(CASE WHEN paid = 1 THEN total_price ELSE 0 END), 0) AS paid_new, "
+                "COALESCE(SUM(CASE WHEN paid = 0 AND status IN ('printed', 'picked') "
+                "THEN total_price ELSE 0 END), 0) AS unpaid_new FROM orders WHERE created_at LIKE ?",
+                (prefix,),
+            ).fetchone()
+            paid_today = conn.execute(
+                "SELECT COALESCE(SUM(total_price), 0) AS amount FROM orders WHERE paid_at LIKE ?",
+                (prefix,),
+            ).fetchone()
+            print(
+                f"当日订单收款: 已收 ¥{money['paid_new']:.2f} | 待收 ¥{money['unpaid_new']:.2f}"
+            )
+            print(f"当日实收（按收款时间）: ¥{paid_today['amount']:.2f}")
+    else:
+        print("暂无订单表。")
+
+    log_columns = {row["name"] for row in conn.execute("PRAGMA table_info(print_logs)")}
+    if log_columns and "created_at" in log_columns:
+        log_rows = conn.execute(
+            "SELECT status, COUNT(*) AS total FROM print_logs WHERE created_at LIKE ? "
+            "GROUP BY status ORDER BY total DESC",
+            (prefix,),
+        ).fetchall()
+        if log_rows:
+            print("当日处理日志:")
+            for row in log_rows:
+                print(f"  {row['status']:<10} {row['total']}")
 
 
 def print_recent(conn: sqlite3.Connection, limit: int, status: str | None, date: str | None) -> None:
@@ -141,7 +215,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="查看 AI 打印管家日志")
     parser.add_argument("--limit", type=int, default=10, help="显示最近 N 条记录")
     parser.add_argument(
-        "--status", choices=["success", "saved", "fallback", "ignored", "failed", "dead"],
+        "--status", choices=["success", "saved", "fallback", "ignored", "cancelled", "failed", "dead"],
         help="按状态筛选",
     )
     parser.add_argument("--date", help="按日期前缀筛选（如 2026-11-09；新记录为本地时区，旧记录为 UTC）")
@@ -152,6 +226,10 @@ def main() -> int:
         choices=["pending_confirm", "printed", "picked", "cancelled", "failed"],
         help="按订单状态筛选（配合 --orders 使用）",
     )
+    parser.add_argument(
+        "--daily", nargs="?", const="__today__", default=None, metavar="DATE",
+        help="打印对账日报（默认今天，可指定 YYYY-MM-DD）",
+    )
     args = parser.parse_args()
 
     if not DB_PATH.exists():
@@ -160,7 +238,10 @@ def main() -> int:
 
     conn = connect()
     try:
-        if args.stats:
+        if args.daily is not None:
+            date = datetime.now().strftime("%Y-%m-%d") if args.daily == "__today__" else args.daily
+            print_daily(conn, date)
+        elif args.stats:
             print_stats(conn)
         elif args.orders:
             print_orders(conn, max(1, args.limit), args.order_status)

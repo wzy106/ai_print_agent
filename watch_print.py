@@ -35,7 +35,8 @@ from pipeline import ProcessResult, process_file
 from settings import (
     Config, DEFAULT_DB_PATH, DEFAULT_OLLAMA_HOST, DEFAULT_OLLAMA_MODEL,
     DEFAULT_VISION_MODEL, DEFAULT_WATCH_DIR, IMAGE_SUFFIXES, TEXT_SUFFIXES,
-    SOURCE_FILENAME, SOURCE_OLLAMA_TEXT, SOURCE_OLLAMA_VISION, load_user_settings,
+    SOURCE_FILENAME, SOURCE_OLLAMA_TEXT, SOURCE_OLLAMA_VISION,
+    load_price_table, load_user_settings,
 )
 
 # ==========================================
@@ -58,6 +59,11 @@ ALLOWED_SIDES = {"single", "double"}
 MAX_COPIES = 100
 OLLAMA_RETRY_CAP = 60.0
 MAX_FAIL_RETRIES = 10  # 最大重试次数，超过则熔断（死信）
+OLLAMA_DEFER_DELAY = 5.0  # Ollama 不可用时文件延后重试的间隔（不消耗重试计数）
+
+
+class OllamaUnavailableError(RuntimeError):
+    """Ollama 服务不可用（连接失败/超时等环境问题）；不应对文件消耗重试计数。"""
 
 
 # ==========================================
@@ -206,6 +212,18 @@ class FileTracker:
         """【释放处理权】仅释放，不增加失败计数，不设置冷却。"""
         with self._lock:
             self._pending.pop(key, None)
+
+    def defer_retry(self, key: str, delay: float = OLLAMA_DEFER_DELAY) -> float:
+        """【延后重试】环境依赖暂不可用时释放文件并设置短冷却，不增加失败计数。"""
+        with self._lock:
+            self._pending.pop(key, None)
+            self._retry_after[key] = time.time() + max(0.1, delay)
+            return max(0.1, delay)
+
+    def fail_count(self, key: str) -> int:
+        """查询某文件当前累计的失败次数（用于测试与可观测）。"""
+        with self._lock:
+            return self._fail_counts.get(key, 0)
 
     def _prune_locked(self, now: float) -> None:
         """【内部清理】清理过期的已处理记录和到期的重试冷却记录。"""
@@ -432,9 +450,13 @@ def _ollama_request(host: str, method: str, path: str, payload: dict[str, Any] |
             body = response.read().decode("utf-8")
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode("utf-8", errors="ignore")[:300]
+        if exc.code >= 500:
+            raise OllamaUnavailableError(f"Ollama 服务异常 HTTP {exc.code} {path}") from exc
         raise RuntimeError(f"HTTP {exc.code} {path}: {detail or exc.reason}") from exc
     except urllib.error.URLError as exc:
-        raise RuntimeError(f"无法连接 Ollama: {exc.reason}") from exc
+        raise OllamaUnavailableError(f"无法连接 Ollama: {exc.reason}") from exc
+    except (TimeoutError, OSError) as exc:
+        raise OllamaUnavailableError(f"无法连接 Ollama: {exc}") from exc
     try: return json.loads(body) if body else {}
     except json.JSONDecodeError as exc: raise RuntimeError(f"返回非 JSON：{body[:200]}") from exc
 
@@ -537,8 +559,12 @@ def analyze_print_intent(path: Path, config: Config) -> tuple[PrintIntent | None
         except Exception as exc:
             last_error = exc
             log.warning("大模型识别失败（%s/%s）%s：%s", attempt, config.ollama_retries, path.name, exc)
+            if isinstance(exc, OllamaUnavailableError):
+                break  # 服务未启动时不必空等重试，交给上层延后重试
             if attempt < config.ollama_retries: time.sleep(min(2.0 * attempt, 8.0))
-            
+
+    if isinstance(last_error, OllamaUnavailableError):
+        raise last_error
     log.error("大模型多次失败：%s | %s", path.name, last_error)
     return None, fallback_source
 
@@ -582,8 +608,12 @@ def analyze_requirement_intent(requirement_text: str, filename: str, config: Con
         except Exception as exc:
             last_error = exc
             log.warning("需求文字解析失败（%s/%s）：%s", attempt, config.ollama_retries, exc)
+            if isinstance(exc, OllamaUnavailableError):
+                break
             if attempt < config.ollama_retries:
                 time.sleep(min(2.0 * attempt, 8.0))
+    if isinstance(last_error, OllamaUnavailableError):
+        raise last_error
     log.error("需求文字多次解析失败：%s", last_error)
     return None
 
@@ -744,6 +774,11 @@ class WatchService:
             self.tracker.complete(key, fp); return
 
         if result.status == "failed":
+            if getattr(result, "defer", False):
+                # Ollama 等外部服务暂不可用：延后重试但绝不消耗失败计数，避免误熔断正常文件
+                delay = self.tracker.defer_retry(key, OLLAMA_DEFER_DELAY)
+                log.warning("依赖服务不可用，%.1f 秒后重试（不消耗重试计数）：%s | %s", delay, path.name, result.message)
+                return
             if not result.retryable:
                 # 永久性失败（格式不支持/文件损坏等）：重试也没用，直接熔断记为 dead
                 log.error("不可重试失败，直接熔断：%s | %s", path.name, result.message)
@@ -847,7 +882,7 @@ def build_config(args: argparse.Namespace) -> Config:
         poll_interval=1.0, workers=max(1, args.workers), include_existing=args.include_existing,
         processed_ttl=max(60.0, args.processed_ttl), processed_max=20000,
         log_level=args.log_level, db_path=Path(args.db_path),
-        printer_name=printer_name,
+        printer_name=printer_name, prices=load_price_table(),
     )
 
 

@@ -344,3 +344,73 @@ def test_watch_service_non_retryable_failure_goes_dead(tmp_path):
     # 熔断后同指纹不再允许重新抢占（不进入重试循环）
     assert service.tracker.try_claim(key, fp) is False
     service.close()
+
+
+# 6. 本轮新增：Ollama 不可用不消耗文件重试计数
+def test_file_tracker_defer_retry_does_not_consume_fail_count(tmp_path):
+    from watch_print import FileTracker
+
+    f = tmp_path / "a.pdf"
+    f.write_bytes(b"content")
+    key = str(f)
+    tracker = FileTracker(ttl=60.0, max_entries=10)
+
+    for _ in range(15):
+        tracker.defer_retry(key, delay=0.1)
+    assert tracker.fail_count(key) == 0
+    # 之后真正的失败仍从第 1 次开始退避，而不是已熔断
+    assert tracker.release_for_retry(key) == 2.0
+
+
+def test_pipeline_ollama_unavailable_returns_defer(tmp_path, monkeypatch):
+    import watch_print
+    from pipeline import process_file
+    from settings import default_config
+
+    def unavailable(*_args, **_kwargs):
+        raise watch_print.OllamaUnavailableError("无法连接 Ollama: Connection refused")
+
+    monkeypatch.setattr(watch_print, "analyze_print_intent", unavailable)
+
+    target = tmp_path / "photo.jpg"
+    target.write_bytes(b"fake-image")
+    db_path = tmp_path / "logs.db"
+    db = PrintLogDB(db_path)
+    result = process_file(target, default_config(db_path=db_path), engine=None, db=db)
+    db.close()
+
+    assert result.status == "failed"
+    assert result.defer is True
+    assert result.retryable is True
+    assert "Ollama 不可用" in result.message
+
+
+def test_watch_service_defer_does_not_consume_retry_budget(tmp_path, monkeypatch):
+    import watch_print
+    from pipeline import ProcessResult
+    from settings import default_config
+    from watch_print import WatchService, fingerprint_of, normalize_path
+
+    watch_dir = tmp_path / "watch"
+    watch_dir.mkdir()
+    target = watch_dir / "photo.jpg"
+    target.write_bytes(b"fake")
+
+    def fake_process_file(*_args, **_kwargs):
+        return ProcessResult(status="failed", message="Ollama 不可用", defer=True)
+
+    monkeypatch.setattr(watch_print, "process_file", fake_process_file)
+
+    cfg = default_config(watch_dir=watch_dir, db_path=tmp_path / "app.db", stable_seconds=0.05)
+    service = WatchService(cfg)
+    service.print_engine = object()
+    key = normalize_path(target)
+    fp = fingerprint_of(target)
+    assert service.tracker.try_claim(key, fp) is True
+
+    service._handle_claimed(key, target)
+
+    assert service.tracker.fail_count(key) == 0
+    # 处于短冷却期，避免立即空转，但不会被熔断
+    assert service.tracker.try_claim(key, fp) is False
+    service.close()

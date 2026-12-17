@@ -6,12 +6,12 @@ from __future__ import annotations
 import logging
 import os
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable
 
 from orders import ORDER_CANCELLED, ORDER_FAILED, ORDER_PRINTED, OrderDB
-from quote import Quote, build_quote
+from quote import Quote, build_quote, calc_quote
 
 log = logging.getLogger("pipeline")
 
@@ -47,13 +47,18 @@ class ProcessResult:
     order_no: str | None = None
     quote: Quote | None = None
     retryable: bool = True
+    # 依赖服务（如 Ollama）暂不可用：稍后重试，但不消耗文件的重试/熔断计数
+    defer: bool = False
 
 
 @dataclass(frozen=True)
 class ConfirmDecision:
-    """确认框返回的决定：是否打印 + 客户昵称/备注。"""
+    """确认框返回的决定：是否打印 + 客户昵称/备注 + 可选的打印参数修改。"""
     confirmed: bool
     customer: str = ""
+    copies: int | None = None
+    color: str | None = None
+    sides: str | None = None
 
 
 def _elapsed_ms(start: float) -> int:
@@ -67,6 +72,17 @@ def _cleanup(*paths: str | None) -> None:
                 os.remove(item)
             except OSError:
                 pass
+
+
+def _resolve_copies(value: Any, fallback: int) -> int:
+    """校验确认框传入的份数（1~100），非法时回退原值。"""
+    if value is None or isinstance(value, bool):
+        return fallback
+    try:
+        copies = int(value)
+    except (TypeError, ValueError):
+        return fallback
+    return min(100, max(1, copies))
 
 
 def process_file(
@@ -93,7 +109,9 @@ def process_file(
     """
     # 延迟导入，避免 watch_print ↔ pipeline 的循环导入
     from settings import SOURCE_CLIPBOARD_OLLAMA, SOURCE_CLIPBOARD_TEXT
-    from watch_print import analyze_print_intent, analyze_requirement_intent, parse_filename_intent
+    from watch_print import (
+        OllamaUnavailableError, analyze_print_intent, analyze_requirement_intent, parse_filename_intent,
+    )
 
     start = time.monotonic()
     intent = None
@@ -166,6 +184,7 @@ def process_file(
                 path, intent, prepared_pdf,
                 temp_dir=Path(prepared_pdf).parent,
                 make_preview=confirm_callback is not None,
+                prices=getattr(config, "prices", None),
             )
             thumb_path = quote.thumbnail_path
 
@@ -187,6 +206,19 @@ def process_file(
                 customer = (decision.customer or "").strip()
                 if customer:
                     orders_db.update_customer(order_no, customer)
+                if confirmed:
+                    # 确认框可修改份数/颜色/单双面：重新计价、回写订单并下发给打印引擎
+                    new_copies = _resolve_copies(decision.copies, quote.copies)
+                    new_color = decision.color if decision.color in ("mono", "color") else quote.color
+                    new_sides = decision.sides if decision.sides in ("single", "double") else quote.sides
+                    if (new_copies, new_color, new_sides) != (quote.copies, quote.color, quote.sides):
+                        intent = replace(intent, copies=new_copies, color=new_color, sides=new_sides)
+                        new_quote = calc_quote(
+                            quote.pages, new_copies, new_color, new_sides,
+                            prices=getattr(config, "prices", None),
+                        )
+                        quote = replace(new_quote, thumbnail_path=quote.thumbnail_path)
+                        orders_db.update_quote(order_no, quote)
 
             if not confirmed:
                 orders_db.set_status(order_no, ORDER_CANCELLED)
@@ -226,6 +258,19 @@ def process_file(
             _cleanup(prepared_pdf, thumb_path)
             if owns_orders and orders_db is not None:
                 orders_db.close()
+
+    except OllamaUnavailableError as exc:
+        # Ollama 暂不可用属于环境问题，不应消耗文件重试计数导致死信熔断
+        log.warning("Ollama 不可用，稍后重试：%s | %s", path.name, exc)
+        message = f"Ollama 不可用：{exc}"
+        try:
+            db.log(
+                path, intent=intent, source=source or "system", status="failed",
+                error=message, duration_ms=_elapsed_ms(start),
+            )
+        except Exception:
+            log.exception("写入失败日志异常：%s", path.name)
+        return ProcessResult(status="failed", message=message, intent=intent, source=source, defer=True)
 
     except Exception as exc:
         log.exception("处理文件异常：%s", path.name)

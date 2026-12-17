@@ -39,16 +39,17 @@ def count_pdf_pages(pdf_path: str | Path) -> int:
         return 1
 
 
-def price_per_sheet(color: str, sides: str) -> float:
-    return PRICE_PER_SHEET.get((color, sides), PRICE_PER_SHEET[("mono", "single")])
+def price_per_sheet(color: str, sides: str, prices: dict | None = None) -> float:
+    table = prices or PRICE_PER_SHEET
+    return table.get((color, sides), table.get(("mono", "single"), PRICE_PER_SHEET[("mono", "single")]))
 
 
-def calc_quote(pages: int, copies: int, color: str, sides: str) -> Quote:
-    """按页数/份数/颜色/单双面计算报价。"""
+def calc_quote(pages: int, copies: int, color: str, sides: str, prices: dict | None = None) -> Quote:
+    """按页数/份数/颜色/单双面计算报价；prices 可传入自定义报价表（默认 settings 价格表）。"""
     pages = max(1, int(pages))
     copies = max(1, int(copies))
     sheets = math.ceil(pages / 2) if sides == "double" else pages
-    unit = price_per_sheet(color, sides)
+    unit = price_per_sheet(color, sides, prices)
     total = round(unit * sheets * copies, 2)
     return Quote(
         pages=pages, copies=copies, color=color, sides=sides,
@@ -94,11 +95,11 @@ def make_thumbnail(source_path: str | Path, pdf_path: str | Path, temp_dir: str 
 
 def build_quote(
     source_path: str | Path, intent: Any, pdf_path: str | Path,
-    temp_dir: str | Path, make_preview: bool = False,
+    temp_dir: str | Path, make_preview: bool = False, prices: dict | None = None,
 ) -> Quote:
     """基于统一转换后的 PDF 计算报价，可选生成首页缩略图。"""
     pages = count_pdf_pages(pdf_path)
-    base = calc_quote(pages, intent.copies, intent.color, intent.sides)
+    base = calc_quote(pages, intent.copies, intent.color, intent.sides, prices=prices)
     if not make_preview:
         return base
     thumb = make_thumbnail(source_path, pdf_path, temp_dir)

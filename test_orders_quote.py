@@ -3,7 +3,9 @@ from pathlib import Path
 
 from pypdf import PdfWriter
 
-from orders import ORDER_CANCELLED, ORDER_FAILED, ORDER_PICKED, ORDER_PRINTED, OrderDB
+from orders import (
+    ORDER_CANCELLED, ORDER_FAILED, ORDER_PICKED, ORDER_PRINTED, OrderDB, export_orders_csv,
+)
 from pipeline import ConfirmDecision, ProcessResult, process_file
 from quote import build_quote, calc_quote, count_pdf_pages
 from settings import default_config
@@ -27,6 +29,7 @@ class FakeEngine:
         self.mode = mode
         self.executed = False
         self.prepared_passed = None
+        self.executed_intent = None
 
     def prepare_pdf(self, path):
         return str(self.prepared)
@@ -34,6 +37,7 @@ class FakeEngine:
     def execute(self, path, intent, prepared_pdf=None):
         self.executed = True
         self.prepared_passed = prepared_pdf
+        self.executed_intent = intent
         return ProcessResult(status=self.status, mode=self.mode, message="ok")
 
 
@@ -266,4 +270,133 @@ def test_pipeline_engine_failure_message_marks_non_retryable(tmp_path):
     assert result.retryable is False
     assert orders.get_order(result.order_no)["status"] == ORDER_FAILED
     orders.close()
+    db.close()
+
+
+# 7. 本轮新增：确认框改参数 / 自定义价格 / 收款与搜索导出 / 迁移
+def test_calc_quote_with_custom_price_table():
+    prices = {
+        ("mono", "single"): 1.0,
+        ("mono", "double"): 1.5,
+        ("color", "single"): 3.0,
+        ("color", "double"): 5.0,
+    }
+    quote = calc_quote(pages=3, copies=2, color="color", sides="double", prices=prices)
+    assert quote.sheets == 2
+    assert quote.unit_price == 5.0
+    assert quote.total_price == 20.0  # 5.0 × 2张 × 2份
+
+
+def test_load_price_table_from_settings_file(tmp_path, monkeypatch):
+    import settings
+
+    fake_settings = tmp_path / "settings.json"
+    fake_settings.write_text(
+        '{"prices": {"mono_single": 1.0, "color_double": 4.5, "mono_double": "bad", "unknown": 9}}',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(settings, "SETTINGS_FILE", fake_settings)
+    table = settings.load_price_table()
+    assert table[("mono", "single")] == 1.0
+    assert table[("color", "double")] == 4.5
+    assert table[("mono", "double")] == settings.PRICE_PER_SHEET[("mono", "double")]
+    assert table[("color", "single")] == settings.PRICE_PER_SHEET[("color", "single")]
+
+
+def test_pipeline_confirm_overrides_reprices_order_and_engine_intent(tmp_path):
+    target = tmp_path / "合同_1份_黑白_单面.pdf"
+    target.write_bytes(b"fake")
+    db_path = tmp_path / "app.db"
+    db = PrintLogDB(db_path)
+    orders = OrderDB(db_path)
+    engine = FakeEngine(tmp_path, pages=3)
+    seen = {}
+
+    def confirm_with_edit(quote, order_no):
+        seen["initial_total"] = quote.total_price
+        return ConfirmDecision(True, "赵六", copies=4, color="color", sides="double")
+
+    result = process_file(
+        target, default_config(db_path=db_path), engine, db,
+        confirm_callback=confirm_with_edit, orders_db=orders,
+    )
+
+    assert seen["initial_total"] == 1.5  # 黑白单面 0.5 × 3页 × 1份
+    assert result.status == "success"
+    assert result.intent.copies == 4
+    assert result.intent.color == "color"
+    assert result.intent.sides == "double"
+    assert engine.executed_intent.copies == 4
+    assert engine.executed_intent.color == "color"
+    assert engine.executed_intent.sides == "double"
+    assert result.quote.sheets == 2          # ceil(3/2)
+    assert result.quote.total_price == 28.0  # 3.5 × 2张 × 4份
+
+    order = orders.get_order(result.order_no)
+    assert order["copies"] == 4
+    assert order["color"] == "color"
+    assert order["sides"] == "double"
+    assert order["sheets"] == 2
+    assert order["total_price"] == 28.0
+    assert order["customer"] == "赵六"
+    orders.close()
+    db.close()
+
+
+def test_orderdb_paid_search_summary_and_csv(tmp_path):
+    db_path = tmp_path / "orders.db"
+    db = OrderDB(db_path)
+    intent = PrintIntent(need_print=True, copies=1, color="mono", sides="single")
+    no1 = db.create_order(
+        file_name="合同A.pdf", file_path="C:/a.pdf", requirement="打印",
+        intent=intent, quote=calc_quote(2, 1, "mono", "single"),
+    )
+    no2 = db.create_order(
+        file_name="海报B.png", file_path="C:/b.png", requirement="彩印",
+        intent=intent, quote=calc_quote(2, 1, "color", "single"), customer="张三",
+    )
+    db.set_status(no1, ORDER_PRINTED)
+    db.set_status(no2, ORDER_PRINTED)
+    db.set_paid(no1, True)
+
+    assert bool(db.get_order(no1)["paid"]) is True
+    assert db.get_order(no1)["paid_at"]
+    assert db.search_orders(keyword="张三")[0]["order_no"] == no2
+    assert db.search_orders(keyword="合同A")[0]["order_no"] == no1
+    assert db.search_orders(keyword="%") == []  # LIKE 通配符被转义
+
+    summary = db.summarize()
+    assert summary["total"] == 2
+    assert summary["paid_amount"] == 1.0
+    assert summary["unpaid_amount"] == 4.0
+
+    csv_path = tmp_path / "orders.csv"
+    count = export_orders_csv(db.search_orders(limit=10), csv_path)
+    assert count == 2
+    content = csv_path.read_text(encoding="utf-8-sig")
+    assert "order_no" in content and no1 in content and no2 in content
+    db.close()
+
+
+def test_orderdb_migrates_paid_columns(tmp_path):
+    db_path = tmp_path / "legacy_orders.db"
+    conn = sqlite3.connect(db_path)
+    conn.execute("""
+        CREATE TABLE orders (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            order_no TEXT NOT NULL UNIQUE, customer TEXT NOT NULL DEFAULT '',
+            file_name TEXT NOT NULL, file_path TEXT NOT NULL, requirement TEXT NOT NULL DEFAULT '',
+            pages INTEGER NOT NULL DEFAULT 0, copies INTEGER NOT NULL DEFAULT 1,
+            color TEXT NOT NULL DEFAULT 'mono', sides TEXT NOT NULL DEFAULT 'single',
+            sheets INTEGER NOT NULL DEFAULT 0, unit_price REAL NOT NULL DEFAULT 0,
+            total_price REAL NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'pending_confirm',
+            created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+        )
+    """)
+    conn.commit()
+    conn.close()
+
+    db = OrderDB(db_path)
+    cols = {row["name"] for row in db._conn.execute("PRAGMA table_info(orders)")}
+    assert {"paid", "paid_at"} <= cols
     db.close()

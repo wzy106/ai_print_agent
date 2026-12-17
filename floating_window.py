@@ -10,21 +10,26 @@ from PyQt5.QtWidgets import (
     QApplication, QWidget, QVBoxLayout, QHBoxLayout, QLabel, QListWidget,
     QPushButton, QMenu, QAction, QSystemTrayIcon, QGraphicsDropShadowEffect, QMessageBox,
     QDialog, QFormLayout, QLineEdit, QComboBox, QFileDialog, QDialogButtonBox,
-    QListWidgetItem,
+    QListWidgetItem, QSpinBox, QDoubleSpinBox,
 )
 from PyQt5.QtCore import Qt, QThread, pyqtSignal
-from PyQt5.QtGui import QColor, QPixmap
+from PyQt5.QtGui import QColor, QIcon, QPixmap
 from logging.handlers import RotatingFileHandler
+from datetime import datetime
 
 # ==========================================
 # 依赖导入与全局配置
 # ==========================================
-from settings import DEFAULT_LOG_DIR, default_config, load_user_settings, save_user_settings
+from settings import (
+    DEFAULT_LOG_DIR, PRICE_KEYS, PRICE_PER_SHEET, default_config, load_user_settings,
+    save_user_settings,
+)
 from watch_print import PrintLogDB, fetch_ollama_models, model_installed
 from pipeline import ConfirmDecision, process_file
+from quote import calc_quote
 from orders import (
     OrderDB, ORDER_CANCELLED, ORDER_FAILED, ORDER_PENDING,
-    ORDER_PICKED, ORDER_PRINTED, ORDER_STATUS_LABELS,
+    ORDER_PICKED, ORDER_PRINTED, ORDER_STATUS_LABELS, export_orders_csv,
 )
 from print_engine import PrintEngine
 
@@ -142,6 +147,7 @@ class ParseWorker(QThread):
             "total_price": quote.total_price,
             "thumbnail": quote.thumbnail_path,
             "requirement": self.requirement_text or "",
+            "prices": dict(getattr(config, "prices", PRICE_PER_SHEET)),
         }
         self._confirm_event.clear()
         self.confirm_requested.emit(data)
@@ -150,9 +156,12 @@ class ParseWorker(QThread):
                 return ConfirmDecision(False, "")
         return self._confirm_result
 
-    def provide_confirm_result(self, confirmed: bool, customer: str = "") -> None:
-        """【主线程侧】确认框关闭后，把结果交还给等待中的工作线程。"""
-        self._confirm_result = ConfirmDecision(confirmed, customer)
+    def provide_confirm_result(
+        self, confirmed: bool, customer: str = "",
+        copies: int | None = None, color: str | None = None, sides: str | None = None,
+    ) -> None:
+        """【主线程侧】确认框关闭后，把结果（含可选的参数修改）交还给等待中的工作线程。"""
+        self._confirm_result = ConfirmDecision(confirmed, customer, copies, color, sides)
         self._confirm_event.set()
 
 
@@ -190,11 +199,11 @@ class OllamaHealthWorker(QThread):
 
 
 class SettingsDialog(QDialog):
-    """【设置面板】选择监控目录与指定打印机，保存到 settings.json 并即时生效。"""
+    """【设置面板】选择监控目录、指定打印机与报价表，保存到 settings.json 并即时生效。"""
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle("打印管家设置")
-        self.resize(420, 160)
+        self.resize(440, 320)
         form = QFormLayout(self)
 
         self.dir_edit = QLineEdit(str(config.watch_dir))
@@ -214,6 +223,23 @@ class SettingsDialog(QDialog):
             self.printer_combo.setCurrentIndex(index)
         form.addRow("指定打印机", self.printer_combo)
 
+        prices = getattr(config, "prices", PRICE_PER_SHEET)
+        price_labels = {
+            ("mono", "single"): "黑白单面（元/张）",
+            ("mono", "double"): "黑白双面（元/张）",
+            ("color", "single"): "彩色单面（元/张）",
+            ("color", "double"): "彩色双面（元/张）",
+        }
+        self.price_spins: dict[tuple[str, str], QDoubleSpinBox] = {}
+        for pair, label in price_labels.items():
+            spin = QDoubleSpinBox()
+            spin.setDecimals(2)
+            spin.setRange(0.0, 999.0)
+            spin.setSingleStep(0.1)
+            spin.setValue(float(prices.get(pair, PRICE_PER_SHEET[pair])))
+            self.price_spins[pair] = spin
+            form.addRow(label, spin)
+
         buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         buttons.accepted.connect(self._save)
         buttons.rejected.connect(self.reject)
@@ -228,6 +254,9 @@ class SettingsDialog(QDialog):
         data = load_user_settings()
         data["watch_dir"] = self.dir_edit.text().strip()
         data["printer_name"] = self.printer_combo.currentData() or ""
+        data["prices"] = {
+            PRICE_KEYS[pair]: round(spin.value(), 4) for pair, spin in self.price_spins.items()
+        }
         try:
             save_user_settings(data)
         except OSError as exc:
@@ -245,12 +274,17 @@ class SettingsDialog(QDialog):
 # 核心类 3：打印前确认与订单台账
 # ==========================================
 class ConfirmPrintDialog(QDialog):
-    """【打印前确认】展示订单号、页数、份数、价格与首页缩略图，确认后才真正出纸。"""
+    """【打印前确认】展示订单号、页数、价格与首页缩略图；份数/颜色/单双面可现场修改并实时重算。"""
     def __init__(self, data: dict, parent=None):
         super().__init__(parent)
         self.setWindowTitle("打印前确认")
-        self.resize(380, 470)
+        self.resize(400, 540)
         self.customer_name = ""
+        self._pages = int(data.get("pages") or 1)
+        self._prices = data.get("prices") or PRICE_PER_SHEET
+        self.copies = int(data.get("copies") or 1)
+        self.color = data.get("color") if data.get("color") in ("mono", "color") else "mono"
+        self.sides = data.get("sides") if data.get("sides") in ("single", "double") else "single"
         layout = QVBoxLayout(self)
 
         title = QLabel(f"订单 {data.get('order_no', '')} · {data.get('file', '')}")
@@ -263,22 +297,39 @@ class ConfirmPrintDialog(QDialog):
         thumb_path = data.get("thumbnail")
         pixmap = QPixmap(thumb_path) if thumb_path else QPixmap()
         if not pixmap.isNull():
-            thumb.setPixmap(pixmap.scaled(240, 240, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+            thumb.setPixmap(pixmap.scaled(220, 220, Qt.KeepAspectRatio, Qt.SmoothTransformation))
         else:
             thumb.setText("📄 暂无预览图")
             thumb.setStyleSheet("color: #888; font-size: 13px; padding: 20px;")
         layout.addWidget(thumb)
 
-        color_text = "彩色" if data.get("color") == "color" else "黑白"
-        sides_text = "双面" if data.get("sides") == "double" else "单面"
-        info = QLabel(
-            f"页数：{data.get('pages')} 页    份数：{data.get('copies')} 份\n"
-            f"颜色：{color_text}    单双面：{sides_text}\n"
-            f"用纸：每份约 {data.get('sheets')} 张    单价：¥{data.get('unit_price', 0):.2f}/张\n"
-            f"预计金额：¥{data.get('total_price', 0):.2f}"
-        )
-        info.setStyleSheet("font-size: 13px; padding: 6px 0;")
-        layout.addWidget(info)
+        # 可编辑的打印参数：份数 / 颜色 / 单双面
+        params = QHBoxLayout()
+        params.addWidget(QLabel("份数："))
+        self.copies_spin = QSpinBox()
+        self.copies_spin.setRange(1, 100)
+        self.copies_spin.setValue(self.copies)
+        self.copies_spin.valueChanged.connect(self._recalc)
+        params.addWidget(self.copies_spin)
+        params.addWidget(QLabel("颜色："))
+        self.color_combo = QComboBox()
+        self.color_combo.addItem("黑白", "mono")
+        self.color_combo.addItem("彩色", "color")
+        self.color_combo.setCurrentIndex(max(0, self.color_combo.findData(self.color)))
+        self.color_combo.currentIndexChanged.connect(self._recalc)
+        params.addWidget(self.color_combo)
+        params.addWidget(QLabel("单双面："))
+        self.sides_combo = QComboBox()
+        self.sides_combo.addItem("单面", "single")
+        self.sides_combo.addItem("双面", "double")
+        self.sides_combo.setCurrentIndex(max(0, self.sides_combo.findData(self.sides)))
+        self.sides_combo.currentIndexChanged.connect(self._recalc)
+        params.addWidget(self.sides_combo)
+        layout.addLayout(params)
+
+        self.info_label = QLabel()
+        self.info_label.setStyleSheet("font-size: 13px; padding: 6px 0;")
+        layout.addWidget(self.info_label)
 
         requirement = data.get("requirement")
         if requirement:
@@ -299,17 +350,34 @@ class ConfirmPrintDialog(QDialog):
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
 
+        self._recalc()
+
+    def _recalc(self, *_args):
+        """参数修改后实时重算用纸张数、单价与总价。"""
+        self.copies = self.copies_spin.value()
+        self.color = self.color_combo.currentData() or "mono"
+        self.sides = self.sides_combo.currentData() or "single"
+        quote = calc_quote(self._pages, self.copies, self.color, self.sides, prices=self._prices)
+        color_text = "彩色" if quote.color == "color" else "黑白"
+        sides_text = "双面" if quote.sides == "double" else "单面"
+        self.info_label.setText(
+            f"页数：{quote.pages} 页    份数：{quote.copies} 份\n"
+            f"颜色：{color_text}    单双面：{sides_text}\n"
+            f"用纸：每份约 {quote.sheets} 张    单价：¥{quote.unit_price:.2f}/张\n"
+            f"预计金额：¥{quote.total_price:.2f}"
+        )
+
     def _on_accept(self):
         self.customer_name = self.customer_edit.text().strip()
         self.accept()
 
 
 class OrdersDialog(QDialog):
-    """【订单台账】查看订单、按状态筛选，并把已打印订单标记为已取件。"""
+    """【订单台账】查看/搜索订单、按状态筛选、标记已取件、标记收款并导出 CSV。"""
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle("订单台账")
-        self.resize(580, 470)
+        self.resize(640, 520)
         self.orders_db = OrderDB(config.db_path)
         layout = QVBoxLayout(self)
 
@@ -324,7 +392,10 @@ class OrdersDialog(QDialog):
         self.filter_combo.addItem("打印失败", ORDER_FAILED)
         self.filter_combo.currentIndexChanged.connect(self.refresh)
         top.addWidget(self.filter_combo)
-        top.addStretch()
+        self.search_edit = QLineEdit()
+        self.search_edit.setPlaceholderText("搜索订单号/客户/文件名")
+        self.search_edit.textChanged.connect(self.refresh)
+        top.addWidget(self.search_edit)
         refresh_btn = QPushButton("刷新")
         refresh_btn.clicked.connect(self.refresh)
         top.addWidget(refresh_btn)
@@ -340,36 +411,51 @@ class OrdersDialog(QDialog):
         bottom = QHBoxLayout()
         picked_btn = QPushButton("标记已取件")
         picked_btn.clicked.connect(self.mark_picked)
+        paid_btn = QPushButton("标记已收款")
+        paid_btn.clicked.connect(self.mark_paid)
+        export_btn = QPushButton("导出 CSV")
+        export_btn.clicked.connect(self.export_csv)
         close_btn = QPushButton("关闭")
         close_btn.clicked.connect(self.accept)
         bottom.addWidget(picked_btn)
+        bottom.addWidget(paid_btn)
+        bottom.addWidget(export_btn)
         bottom.addStretch()
         bottom.addWidget(close_btn)
         layout.addLayout(bottom)
 
         self.refresh()
 
-    def refresh(self):
+    def _current_filter(self) -> tuple[str, str | None]:
+        return self.search_edit.text().strip(), self.filter_combo.currentData()
+
+    def refresh(self, *_args):
         self.order_list.clear()
-        status = self.filter_combo.currentData()
-        rows = self.orders_db.list_orders(status=status, limit=200)
+        keyword, status = self._current_filter()
+        rows = self.orders_db.search_orders(keyword=keyword, status=status, limit=200)
         for row in rows:
             label = ORDER_STATUS_LABELS.get(row["status"], row["status"])
             customer = row["customer"] or "-"
             color_text = "彩色" if row["color"] == "color" else "黑白"
             sides_text = "双面" if row["sides"] == "double" else "单面"
             created = str(row["created_at"])[:19].replace("T", " ")
+            paid_text = "已收款" if row["paid"] else "未收款"
             text = (
-                f"{row['order_no']}  [{label}]  客户: {customer}\n"
+                f"{row['order_no']}  [{label}]  [{paid_text}]  客户: {customer}\n"
                 f"   {row['file_name']} | {row['pages']}页×{row['copies']}份 | {color_text}{sides_text}"
                 f" | ¥{row['total_price']:.2f} | {created}"
             )
             item = QListWidgetItem(text)
             item.setData(Qt.UserRole, row["order_no"])
             item.setData(Qt.UserRole + 1, row["status"])
+            item.setData(Qt.UserRole + 2, bool(row["paid"]))
             self.order_list.addItem(item)
-        pending = len(self.orders_db.list_orders(status=ORDER_PRINTED, limit=500))
-        self.summary_label.setText(f"当前显示 {len(rows)} 单；已打印待取 {pending} 单")
+        summary = self.orders_db.summarize(keyword=keyword, status=status)
+        pending_rows = self.orders_db.search_orders(status=ORDER_PRINTED, limit=500)
+        self.summary_label.setText(
+            f"当前显示 {len(rows)} 单（共 {summary['total']} 单）；已打印待取 {len(pending_rows)} 单；"
+            f"已收 ¥{summary['paid_amount']:.2f} | 待收 ¥{summary['unpaid_amount']:.2f}"
+        )
 
     def mark_picked(self):
         item = self.order_list.currentItem()
@@ -383,6 +469,39 @@ class OrdersDialog(QDialog):
             return
         self.orders_db.set_status(order_no, ORDER_PICKED)
         self.refresh()
+
+    def mark_paid(self):
+        item = self.order_list.currentItem()
+        if item is None:
+            QMessageBox.information(self, "提示", "请先选中一条订单")
+            return
+        order_no = item.data(Qt.UserRole)
+        status = item.data(Qt.UserRole + 1)
+        if item.data(Qt.UserRole + 2):
+            QMessageBox.information(self, "提示", "该订单已标记为已收款")
+            return
+        if status not in (ORDER_PRINTED, ORDER_PICKED):
+            QMessageBox.information(self, "提示", "只有已打印/已取件的订单才能标记收款")
+            return
+        self.orders_db.set_paid(order_no, True)
+        self.refresh()
+
+    def export_csv(self):
+        keyword, status = self._current_filter()
+        rows = self.orders_db.search_orders(keyword=keyword, status=status, limit=100000)
+        if not rows:
+            QMessageBox.information(self, "提示", "当前筛选条件下没有可导出的订单")
+            return
+        default_name = f"orders_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv"
+        path, _ = QFileDialog.getSaveFileName(self, "导出订单", default_name, "CSV 文件 (*.csv)")
+        if not path:
+            return
+        try:
+            count = export_orders_csv(rows, path)
+        except OSError as exc:
+            QMessageBox.warning(self, "导出失败", f"无法写入文件：{exc}")
+            return
+        QMessageBox.information(self, "导出成功", f"已导出 {count} 条订单到：\n{path}")
 
 
 # ==========================================
@@ -522,9 +641,15 @@ class FloatingWindow(QWidget):
         self.clipboard.dataChanged.connect(self.on_clipboard_changed)
 
     def init_tray(self):
-        """【初始化系统托盘】在右下角任务栏生成图标"""
+        """【初始化系统托盘】在右下角任务栏生成图标（优先使用 assets/app.ico）"""
+        icon_path = Path(__file__).resolve().parent / "assets" / "app.ico"
+        if icon_path.exists():
+            app_icon = QIcon(str(icon_path))
+            self.setWindowIcon(app_icon)
+        else:
+            app_icon = self.style().standardIcon(self.style().SP_ComputerIcon)
         self.tray_icon = QSystemTrayIcon(self)
-        self.tray_icon.setIcon(self.style().standardIcon(self.style().SP_ComputerIcon))
+        self.tray_icon.setIcon(app_icon)
         self.tray_icon.setToolTip("AI 打印管家")
         
         tray_menu = QMenu()
@@ -685,7 +810,9 @@ class FloatingWindow(QWidget):
                 dialog = ConfirmPrintDialog(data, self)
                 accepted = dialog.exec_() == QDialog.Accepted
                 customer = dialog.customer_name if accepted else ""
-                worker.provide_confirm_result(accepted, customer)
+                worker.provide_confirm_result(
+                    accepted, customer, dialog.copies, dialog.color, dialog.sides,
+                )
                 if accepted:
                     self.update_status("⚙️ 正在打印...", "#ffaa00")
                 else:
