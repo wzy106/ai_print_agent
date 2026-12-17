@@ -16,13 +16,13 @@
 | `pipeline.py` | **共享处理管线**（业务闭环） | 定义统一结果模型 `ProcessResult`（含 `order_no / quote / retryable / defer`）与 `ConfirmDecision`（含 `copies / color / sides / printer` 可选修改），核心函数 `process_file()` 完成“**剪贴板截图需求（视觉模型）** / 文字需求优先（正则 → 文本大模型联合文件名兜底）→ 意图解析 → 预转 PDF → 页数统计/报价/缩略图 → 创建或复用失败订单 → 确认回调（GUI 弹窗 / 后台自动确认 / 自动确认开关）→ **按确认框修改的参数重新计价、回写订单并下发引擎与本次打印机** → 打印 → 更新订单状态并写日志”；新增 `reprint_order()` 按订单台账保存的文件与参数重打（复用原订单号并记日志）；对永久性错误标记 `retryable=False`；对 Ollama 不可用返回 `defer=True`。GUI 与后台监控共用。 |
 | `quote.py` | **报价与预览** | `count_pdf_pages()` 用 pypdf 统计页数；`calc_quote()` / `price_per_sheet()` 按 `pages/copies/color/sides` 与可选自定义价格表计算每份用纸张数、单价与总价（双面 `ceil(pages/2)` 张）；`make_thumbnail()` 为图片（Pillow，后缀白名单来自 settings）或 PDF/Office/文本转出的 PDF（pypdfium2 渲染第一页）生成首页缩略图；`build_quote()` 组合为 `Quote` 对象（支持传入 `prices`）。 |
 | `orders.py` | **订单台账** | `OrderDB` 在同一个 `print_logs.db` 中维护 `orders` 表：订单号（当日流水 `YYYYMMDD-001`）、客户昵称/备注、文件名/路径、需求原文、页数、份数、颜色、单双面、用纸张数、单价、总价、状态（`pending_confirm / printed / picked / cancelled / failed`）、**收款状态 `paid / paid_at`（旧库自动迁移）**与时间戳；提供创建、改客户、改状态、**改报价 `update_quote()`**、**手动改价 `update_total_price()`**、**标记收款 `set_paid()`**、按关键字/状态**搜索 `search_orders()`**、**收款汇总 `summarize()`**、**导出 CSV `export_orders_csv()`**，以及 `find_failed_order()` / `reopen_order()` 供重试幂等复用失败订单。 |
-| `floating_window.py` | **前台交互层**（PyQt5 GUI） | 无边框半透明悬浮窗 + 系统托盘常驻（托盘/窗口图标优先使用 `assets/app.ico`）；支持**多文件拖拽**（全部入 `pending_files` 队列，忽略文件夹并去重）与窗口拖动；剪贴板文字按 15 秒时序窗口与队列文件**批量自动绑定**，**剪贴板截图自动保存临时 PNG 并交给视觉模型识别需求**（手动兜底按钮同时支持文字与截图）；`ParseWorker(QThread)` 把耗时处理交给共享 `pipeline.process_file()`，`ReprintWorker(QThread)` 后台重打；**打印前确认框排队**（`deque` + 活动标志，避免多个模态框叠罗汉），展示缩略图、页数、单价与预估金额、需求原文、客户昵称输入，并**可现场修改份数/颜色/单双面并实时重算金额、选择本次打印机**；任务列表反馈 `success / saved / fallback / ignored / cancelled / failed` 并显示订单号/金额；**📋 订单台账**对话框支持按状态筛选、**搜索订单号/客户/文件名**、标记已取件、**标记已收款**、**修改价格**、**取消订单**、**重打此单**、**导出 CSV** 与已收/待收汇总；启动时后台做 **Ollama/模型健康检查**；**⚙️ 设置面板**可配置监控目录、指定打印机、四项价格、Ollama 地址/文本模型/视觉模型/超时/重试、文件稳定等待与自动确认开关；**单实例保护**（Windows 命名互斥量，重复启动弹提示退出）；运行日志写入 `logs/app.log`；提供 `main()` 供统一入口调用。 |
+| `floating_window.py` | **前台交互层**（PyQt5 GUI） | 无边框半透明悬浮窗 + 系统托盘常驻（托盘/窗口图标优先使用 `assets/app.ico`）；支持**多文件拖拽**（全部入 `pending_files` 队列，忽略文件夹并去重）与窗口拖动，**四边/四角可用鼠标拖拽缩放并记住窗口大小**；剪贴板文字按 15 秒时序窗口与队列文件**批量自动绑定**，**剪贴板截图自动保存临时 PNG 并交给视觉模型识别需求**（手动兜底按钮同时支持文字与截图）；`ParseWorker(QThread)` 把耗时处理交给共享 `pipeline.process_file()`，`ReprintWorker(QThread)` 后台重打；**打印前确认框排队**（`deque` + 活动标志，避免多个模态框叠罗汉），展示缩略图、页数、单价与预估金额、需求原文、客户昵称输入，并**可现场修改份数/颜色/单双面并实时重算金额、选择本次打印机**；任务列表反馈 `success / saved / fallback / ignored / cancelled / failed` 并显示订单号/金额；**📋 订单台账**对话框支持按状态筛选、**搜索订单号/客户/文件名**、标记已取件、**标记已收款**、**修改价格**、**取消订单**、**重打此单**、**导出 CSV** 与已收/待收汇总；启动时后台做 **Ollama/模型健康检查**；**⚙️ 设置面板**可配置监控目录、指定打印机、四项价格、Ollama 地址/文本模型/视觉模型/超时/重试、文件稳定等待与自动确认开关；**单实例保护**（Windows 命名互斥量，重复启动弹提示退出）；运行日志写入 `logs/app.log`；提供 `main()` 供统一入口调用。 |
 | `watch_print.py` | **调度与解析引擎**（后台监控 + 核心纯逻辑库） | `FileTracker` 负责文件指纹去重、防抖、指数退避重试、死信熔断、**`defer_retry()` 指数延后重试（5s→10s→20s→40s→60s）不消耗失败计数**；`PrintLogDB` 以 SQLite WAL 模式并发落库（含 `mode / output_path / duration_ms / order_no` 字段与旧库自动迁移；时间为本地时区 ISO）；`parse_filename_intent` 正则优先解析需求，`analyze_print_intent` 在正则未命中时调用 Ollama 文本/视觉模型兜底，`analyze_requirement_intent` 解析剪贴板口语化需求，**`analyze_screenshot_requirement()` 解析剪贴板聊天截图**，连接失败/超时抛出 `OllamaUnavailableError`；`validate_intent` 强校验模型输出；`WatchService` 用 watchdog 监听目录（带定时全量扫描与轮询降级）、多线程队列消费，处理闭环委托 `pipeline.process_file()`；**不可重试失败（`retryable=False`）直接熔断写 `dead`**，**Ollama 不可用（`defer=True`）指数延后重试但不占用重试预算**；CLI 参数未显式指定时读取 `settings.json`（目录、Ollama、打印机、价格表）。 |
 | `print_engine.py` | **底层打印引擎** | 读取注册表获取真实桌面路径（兼容 OneDrive 重定向）；探测打印机按“**本次任务指定打印机 → 设置指定打印机 → 系统默认打印机 → 枚举本地+网络打印机**”优先级并过滤虚拟打印机；`_normalize` 统一转临时 PDF：图片（Pillow，支持 jpg/png/bmp/webp/gif/tiff）、**纯文本/日志/网页等文本文件（`_text_to_pdf`：编码探测 + 中文字体 + A4 分页折行）**、Word/Excel/PPT（win32com，打开前禁宏）、PDF 透传；格式白名单统一来自 `settings`；提供 `prepare_pdf()` 预转换供报价/预览复用，`execute(..., prepared_pdf=..., printer=...)` 复用结果并支持本次指定打印机；持有 **进程内 + 跨进程（Windows 命名互斥量）** 互斥锁，返回统一 `ProcessResult`；双轨制：模式 A 返回 `saved` 存桌面、模式 B 调用 SumatraPDF 静默打印并通过 `query_printer_jobs()` 记录队列作业数；模式 B 内阶梯降级；彻底失败兜底存桌面返回 `fallback`。 |
 | `test_watch_print.py` | **单元测试**（pytest，24 用例） | 覆盖文件名正则解析、`extract_json_object`、`validate_intent` 校验、中文数字 `_parse_cn_number` 边界、旧库 schema 自动迁移、`pipeline.process_file` 报价/订单/写库字段、`FileTracker` 指数退避/熔断/指纹去重、`PrintLogDB` 多线程并发写库、剪贴板需求 LLM 兜底路径、格式白名单单一来源、watch 不可重试失败直接熔断 dead、**Ollama 不可用 defer 指数退避与不消耗重试计数、截图需求视觉解析**。 |
 | `test_print_engine.py` | **引擎单元测试**（pytest，7 用例） | 图片转 PDF、虚拟打印机过滤、指定打印机优先级、未知后缀 `failed`、无实体机模式 A 返回 `saved`、**文本转 PDF（中文多行）**、**tiff/gif 图片转 PDF**。依赖 Windows（`pytest.importorskip("win32print")` + `skipif`）。 |
 | `test_orders_quote.py` | **报价/订单单元测试**（pytest，22 用例） | 报价计算、PDF 页数与缩略图、订单流水/状态/客户、确认框取消、确认打印、失败订单查找与重开、重试复用订单号、永久失败不可重试、自定义价格表与 settings.json 价格解析、确认框改份数/颜色/单双面后重算并回写订单与引擎意图、订单收款标记/搜索/汇总/CSV 导出、旧 orders 表自动迁移 paid 列、**截图需求解析、确认框指定打印机传递、重打订单（成功/缺失文件）、手动改价校验、扩展设置读取、数据库备份/清理/区间报表**。 |
-| `test_gui.py` | **GUI 自动化测试**（pytest，3 用例） | 使用 `QT_QPA_PLATFORM=offscreen` 离屏运行：确认框改参数实时重算金额与选择本次打印机；设置面板保存价格/Ollama/重试等字段；订单台账搜索、标记收款、改价、取消、触发重打信号。 |
+| `test_gui.py` | **GUI 自动化测试**（pytest，4 用例） | 使用 `QT_QPA_PLATFORM=offscreen` 离屏运行：确认框改参数实时重算金额与选择本次打印机；设置面板保存价格/Ollama/重试等字段；订单台账搜索、标记收款、改价、取消、触发重打信号；悬浮窗恢复/拖拽边缘缩放/最小尺寸限制/尺寸持久化。 |
 | `check_db.py` | **账本查看与维护工具（CLI）** | 以项目目录为基准连接 `print_logs.db`，支持 `--limit`、`--status`（含 `cancelled`）、`--date`、`--stats`（状态/模式/耗时/订单金额/收款汇总）、`--orders`（含收款状态）、`--daily [YYYY-MM-DD]` 对账日报、**`--range START END` 区间报表**、**`--backup` 在线备份到 `backups/`**、**`--prune-logs DAYS` 清理旧处理日志**、**`--prune-orders DAYS` 清理旧已取件/已取消订单**。 |
 | `main.py` | **统一入口** | `python main.py [gui\|watch\|stats]`：默认启动 GUI；`watch` 把后续参数透传给 `watch_print.py`；`stats` 把后续参数透传给 `check_db.py`。 |
 | `build.bat` | **打包脚本** | 调用 PyInstaller 将 `main.py` 打包为 `dist\AIPrintShop\AIPrintShop.exe`（windowed，带应用图标与 pywin32/pypdfium2 hidden imports）；本轮已实际执行打包验证成功（产物生成于 `dist/`，不入库，运行时仍需在目标机实测）。 |
@@ -179,7 +179,7 @@ graph TD
 ### 交互与捕获层 (`floating_window.py`)
 | 能力 | 说明 |
 | --- | --- |
-| **桌面悬浮窗** | 无边框、半透明挂件，支持自由拖拽移动，具备系统托盘常驻能力。 |
+| **桌面悬浮窗** | 无边框、半透明挂件，支持自由拖拽移动与**四边/四角鼠标拖拽缩放**（记住窗口大小），具备系统托盘常驻能力。 |
 | **双向触发绑定** | 支持"先拖文件后复制"与"先复制后拖文件"两种顺序，内置 15 秒时序防串台机制；支持一次拖入多个文件入队，共享同一份需求文字批量处理，确认框依次排队弹出。 |
 | **单实例保护** | 重复双击桌面图标不会出现第二个悬浮窗，而是提示已有实例在运行。 |
 | **手动读取兜底** | 若剪贴板信号被输入法或其他软件拦截，提供手动读取按钮确保业务不断档。 |
@@ -607,8 +607,23 @@ python main.py stats --prune-orders 90              # 清理 90 天前的已取�
 ### 7. 自动化测试与打包验证
 
 - 新增 `test_gui.py`，以 `QT_QPA_PLATFORM=offscreen` 离屏测试确认框、设置面板、订单台账交互，无需真实桌面；
-- 测试总数 **42 → 56**（watch 24 / engine 7 / orders+quote 22 / GUI 3）；
+- 测试总数 **42 → 57**（watch 24 / engine 7 / orders+quote 22 / GUI 4）；
 - 本机实际执行 `build.bat`（PyInstaller 6.22.3）打包成功：生成 `dist/AIPrintShop/AIPrintShop.exe`（约 9.3 MB，带应用图标与 pywin32/pypdfium2 hidden imports，产物不入库）；仍需在门店目标机启动一次确认 COM/打印机/托盘运行时行为。
+
+### 8. 悬浮窗可用鼠标拖拽缩放大小
+
+- 鼠标移到悬浮窗**四条边**或**四个角**（约 12 像素感应区）时，光标变为对应的双向箭头：左右 ↔、上下 ↕、两角 ⤡/⤢；
+- 按住左键拖动即可像普通窗口一样改大/改小；四边与四角都支持，内部面板与控件随窗口同步缩放；
+- 设有最小尺寸 **300 × 380**，避免拖太小把按钮挤没；拖动窗口本体（面板内部）仍保持原有的移动位置功能；
+- 缩放结束后把 `window_size` 写入 `settings.json`，下次启动自动恢复上次大小：
+
+```json
+{
+  "window_size": [420, 620]
+}
+```
+
+- 离屏自动化测试覆盖：恢复保存尺寸、右下角放大、超过下限被最小尺寸限制、保存到设置且不覆盖其它设置项。
 
 ---
 
@@ -751,6 +766,8 @@ python main.py stats --prune-orders 90              # 清理 90 天前的已取�
 - **删除的历史边界**：`substr(created_at, 1, 10) < cutoff` 用 ISO 日期前缀做纯文本比较，避免解析不同时区偏移（旧 UTC / 新本地时区）带来的复杂度；清理订单只允许 `picked/cancelled` 状态，保护未取件资产。
 - **离屏 GUI 测试**：在导入 `PyQt5` 前设置 `QT_QPA_PLATFORM=offscreen`，`QApplication` 无需真实显示器即可创建对话框并触发控件信号；对 `QInputDialog` / `QMessageBox` 这类模态静态方法用 `monkeypatch` 替换返回值，就能自动测试“改价/取消/重打”交互路径。
 - **PyInstaller hidden imports**：`win32print/win32api/win32event`、`win32com.client`、`pythoncom`、`pypdfium2` 属于运行时动态加载或子模块，静态分析容易漏掉；显式 `--hidden-import` 并在 `--windowed` 下加 `--icon` 才能得到完整可执行目录。
+- **无边框窗口缩放（Frameless resize）**：`Qt.FramelessWindowHint` 去掉了系统边框，也失去了系统自带的缩放边缘。需要自己实现“命中测试 + 拖动改几何”：`_resize_edges_at(pos)` 判断鼠标靠近面板哪条边（用面板几何 `rect` + 感应边距），按下时记录起始几何与全局坐标，移动时按位移修正左/右/上/下边界并用 `WINDOW_MIN_WIDTH/HEIGHT` 钳制，`resizeEvent` 把内部 `main_widget` 同步到 `width/height - 2*边距`；鼠标悬停通过 `setMouseTracking(True)` 配合光标形状（`SizeHorCursor/SizeVerCursor/SizeFDiagCursor/SizeBDiagCursor`）给出反馈。
+- **`QRect.right()` 是闭区间**：Qt 的 `QRect.right() == x + width - 1`，所以计算宽度用 `right - left + 1`，最小尺寸限制用 `start.right() - (MIN_W - 1)`，直接把 `right` 当 `x+width` 会差 1 像素。尺寸持久化在缩放释放时写一次 `settings.json`，避免拖动过程中每个鼠标事件都写盘。
 
 ---
 
@@ -820,12 +837,12 @@ pip install pytest
 pytest test_watch_print.py test_print_engine.py test_orders_quote.py test_gui.py -v
 ```
 
-当前共 **56 个用例**：
+当前共 **57 个用例**：
 
 - `test_watch_print.py`（24 个）：文件名意图解析、JSON 提取、`validate_intent` 校验、`_parse_cn_number` 边界、`一百份` 解析、旧库迁移、`pipeline.process_file` 报价/订单/写库、`FileTracker` 退避/熔断/去重、并发写库、剪贴板 LLM 兜底、格式白名单单一来源、watch 不可重试失败直接 dead、Ollama 不可用 defer 且不消耗重试计数、**defer 指数退避、截图需求视觉解析及服务不可用异常**。
 - `test_print_engine.py`（7 个）：图片转 PDF、虚拟打印机过滤、指定打印机优先级、未知后缀 `failed`、模式 A 返回 `saved`、文本转 PDF、tiff/gif 转 PDF（依赖 Windows，非 Windows 自动跳过）。
 - `test_orders_quote.py`（22 个）：报价计算、PDF 页数与缩略图、订单流水/状态/客户、确认取消、确认打印、失败订单查找与重开、重试复用同一订单号、prepare 永久失败不可重试、引擎失败消息判永久错误、自定义价格表与 settings.json 价格解析、确认框改参数重算并回写订单/引擎意图、收款标记/搜索/汇总/CSV 导出、orders 表 paid 列自动迁移、**截图需求流程与 defer、确认框指定打印机传递、重打订单成功/缺失文件、手动改价校验、扩展用户设置、备份/清理/区间报表**。
-- `test_gui.py`（3 个，离屏）：**确认框改参数实时重算与选择打印机、设置面板保存全部字段、订单台账搜索/收款/改价/取消/重打信号**。
+- `test_gui.py`（4 个，离屏）：**确认框改参数实时重算与选择打印机、设置面板保存全部字段、订单台账搜索/收款/改价/取消/重打信号、悬浮窗边缘缩放与尺寸记忆**。
 
 ## 🗺️ 后续可选优化
 

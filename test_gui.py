@@ -130,3 +130,74 @@ def test_orders_dialog_search_paid_price_cancel_reprint(fw, tmp_path, monkeypatc
         assert emitted == [order_no]
     finally:
         dialog.orders_db.close()
+
+
+def test_floating_window_resize_by_edges_and_persist(fw, monkeypatch):
+    from PyQt5.QtCore import QEvent, QPoint, QPointF, Qt
+    from PyQt5.QtGui import QMouseEvent
+
+    saved = []
+
+    def fake_load():
+        return {"window_size": [360, 520], "keep": 1}
+
+    monkeypatch.setattr(fw, "load_user_settings", fake_load)
+    monkeypatch.setattr(fw, "save_user_settings", lambda data: saved.append(dict(data)))
+    monkeypatch.setattr(fw.FloatingWindow, "_start_health_check", lambda self: None)
+    monkeypatch.setattr(fw.FloatingWindow, "init_tray", lambda self: None)
+    monkeypatch.setattr(fw.FloatingWindow, "init_clipboard", lambda self: None)
+
+    win = fw.FloatingWindow()
+    try:
+        win.show()
+        # 启动时恢复上次保存的尺寸，内部面板同步缩放
+        assert (win.width(), win.height()) == (360, 520)
+        assert win.minimumSize().width() == fw.WINDOW_MIN_WIDTH
+        assert win.main_widget.width() == 360 - fw.WINDOW_SHADOW_MARGIN * 2
+        assert win.main_widget.height() == 520 - fw.WINDOW_SHADOW_MARGIN * 2
+
+        # 右下角按下 → 拖动放大
+        start = QPoint(win.width() - 12, win.height() - 12)
+        assert win._resize_edges_at(start) == (False, True, False, True)
+        global_start = win.mapToGlobal(start)
+        win.mousePressEvent(QMouseEvent(
+            QEvent.MouseButtonPress, QPointF(start), QPointF(global_start),
+            Qt.LeftButton, Qt.LeftButton, Qt.NoModifier,
+        ))
+        assert win._resize_edges == (False, True, False, True)
+
+        target = start + QPoint(40, 60)
+        win.mouseMoveEvent(QMouseEvent(
+            QEvent.MouseMove, QPointF(target), QPointF(global_start + QPoint(40, 60)),
+            Qt.NoButton, Qt.LeftButton, Qt.NoModifier,
+        ))
+        assert (win.width(), win.height()) == (400, 580)
+        assert win.main_widget.width() == 400 - fw.WINDOW_SHADOW_MARGIN * 2
+
+        win.mouseReleaseEvent(QMouseEvent(
+            QEvent.MouseButtonRelease, QPointF(target), QPointF(global_start + QPoint(40, 60)),
+            Qt.LeftButton, Qt.NoButton, Qt.NoModifier,
+        ))
+        assert saved[-1]["window_size"] == [400, 580]
+        assert saved[-1]["keep"] == 1
+
+        # 继续往左上拖超过下限 → 不能小于最小尺寸
+        smaller_start = QPoint(win.width() - 12, win.height() - 12)
+        global_small = win.mapToGlobal(smaller_start)
+        win.mousePressEvent(QMouseEvent(
+            QEvent.MouseButtonPress, QPointF(smaller_start), QPointF(global_small),
+            Qt.LeftButton, Qt.LeftButton, Qt.NoModifier,
+        ))
+        win.mouseMoveEvent(QMouseEvent(
+            QEvent.MouseMove, QPointF(0, 0), QPointF(global_small + QPoint(-800, -800)),
+            Qt.NoButton, Qt.LeftButton, Qt.NoModifier,
+        ))
+        assert win.width() == fw.WINDOW_MIN_WIDTH
+        assert win.height() == fw.WINDOW_MIN_HEIGHT
+        win.mouseReleaseEvent(QMouseEvent(
+            QEvent.MouseButtonRelease, QPointF(0, 0), QPointF(global_small + QPoint(-800, -800)),
+            Qt.LeftButton, Qt.NoButton, Qt.NoModifier,
+        ))
+    finally:
+        win.close()
+        win.deleteLater()

@@ -48,6 +48,14 @@ INTENT_KEYWORDS = re.compile(r"(打印|彩|黑白|单面|双面|\d+份|[一二�
 # 时间窗口（秒）：如果剪贴板变动超过这个时间，就认为是历史脏数据，不再与拖拽的文件绑定
 CLIPBOARD_TIMEOUT = 15.0
 
+# 悬浮窗尺寸与边缘拖拽缩放
+WINDOW_DEFAULT_WIDTH = 340
+WINDOW_DEFAULT_HEIGHT = 480
+WINDOW_MIN_WIDTH = 300
+WINDOW_MIN_HEIGHT = 380
+WINDOW_SHADOW_MARGIN = 10  # main_widget 四周给阴影预留的透明边距
+WINDOW_RESIZE_MARGIN = 12  # 鼠标靠近面板边缘多少像素内可拖拽缩放
+
 # 剪贴板需求截图的临时保存目录
 CLIPBOARD_IMAGE_DIR = Path(tempfile.gettempdir()) / "AI_Print_Shop"
 
@@ -759,11 +767,27 @@ class FloatingWindow(QWidget):
         """【UI 初始化】搭建窗口骨架、样式表与各个控件"""
         self.setWindowFlags(Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool)
         self.setAttribute(Qt.WA_TranslucentBackground)
-        self.resize(340, 480)
+        # 恢复上次关闭时的窗口大小（非法/越界尺寸回退默认值）
+        width, height = WINDOW_DEFAULT_WIDTH, WINDOW_DEFAULT_HEIGHT
+        saved_size = load_user_settings().get("window_size")
+        if isinstance(saved_size, (list, tuple)) and len(saved_size) == 2:
+            try:
+                saved_w, saved_h = int(saved_size[0]), int(saved_size[1])
+                if saved_w >= WINDOW_MIN_WIDTH and saved_h >= WINDOW_MIN_HEIGHT:
+                    width, height = min(saved_w, 2400), min(saved_h, 2400)
+            except (TypeError, ValueError):
+                pass
+        self.resize(width, height)
+        self.setMinimumSize(WINDOW_MIN_WIDTH, WINDOW_MIN_HEIGHT)
         self.setFocusPolicy(Qt.StrongFocus)
 
         self.main_widget = QWidget(self)
-        self.main_widget.setGeometry(10, 10, 320, 460)
+        self.main_widget.setGeometry(
+            WINDOW_SHADOW_MARGIN, WINDOW_SHADOW_MARGIN,
+            max(0, width - WINDOW_SHADOW_MARGIN * 2), max(0, height - WINDOW_SHADOW_MARGIN * 2),
+        )
+        self.main_widget.setMouseTracking(True)
+        self.setMouseTracking(True)
         self.main_widget.setStyleSheet("QWidget { background-color: rgba(25, 25, 30, 240); border-radius: 15px; }")
         
         shadow = QGraphicsDropShadowEffect(self)
@@ -830,8 +854,12 @@ class FloatingWindow(QWidget):
         """)
         layout.addWidget(self.task_list)
 
-        self.setAcceptDrops(True) 
-        self.drag_position = None 
+        self.setAcceptDrops(True)
+        self.drag_position = None
+        # 鼠标缩放状态：当前拖动的边(左/右/上/下)、按下时的全局坐标与窗口几何
+        self._resize_edges: tuple[bool, bool, bool, bool] | None = None
+        self._resize_start_global = None
+        self._resize_start_geom = None
 
     def open_settings(self):
         """打开设置对话框（监控目录 / 指定打印机）。"""
@@ -1148,18 +1176,119 @@ class FloatingWindow(QWidget):
         """)
 
     # ==========================================
-    # 窗口拖动与快捷键
+    # 窗口拖动、边缘缩放与快捷键
     # ==========================================
+    def resizeEvent(self, event):
+        """窗口大小变化时同步内部承载面板，保证内容随窗口缩放。"""
+        super().resizeEvent(event)
+        if hasattr(self, "main_widget"):
+            self.main_widget.setGeometry(
+                WINDOW_SHADOW_MARGIN, WINDOW_SHADOW_MARGIN,
+                max(0, self.width() - WINDOW_SHADOW_MARGIN * 2),
+                max(0, self.height() - WINDOW_SHADOW_MARGIN * 2),
+            )
+
+    def _resize_edges_at(self, pos) -> tuple[bool, bool, bool, bool]:
+        """判断鼠标位置靠近面板哪条边/角，返回 (左, 右, 上, 下)。"""
+        rect = self.main_widget.geometry()
+        x, y = pos.x(), pos.y()
+        left = x <= rect.left() + WINDOW_RESIZE_MARGIN
+        right = x >= rect.right() + 1 - WINDOW_RESIZE_MARGIN
+        top = y <= rect.top() + WINDOW_RESIZE_MARGIN
+        bottom = y >= rect.bottom() + 1 - WINDOW_RESIZE_MARGIN
+        return left, right, top, bottom
+
+    @staticmethod
+    def _cursor_for_edges(edges: tuple[bool, bool, bool, bool]):
+        left, right, top, bottom = edges
+        if (left and top) or (right and bottom):
+            return Qt.SizeFDiagCursor
+        if (right and top) or (left and bottom):
+            return Qt.SizeBDiagCursor
+        if left or right:
+            return Qt.SizeHorCursor
+        if top or bottom:
+            return Qt.SizeVerCursor
+        return Qt.ArrowCursor
+
+    def _update_resize_cursor(self, pos):
+        cursor = self._cursor_for_edges(self._resize_edges_at(pos))
+        if cursor == Qt.ArrowCursor:
+            self.unsetCursor()
+        else:
+            self.setCursor(cursor)
+
+    def _perform_resize(self, global_pos):
+        """根据按下时的几何与鼠标位移计算新窗口矩形（支持四条边与四个角）。"""
+        if self._resize_edges is None or self._resize_start_geom is None or self._resize_start_global is None:
+            return
+        left, right, top, bottom = self._resize_edges
+        start = self._resize_start_geom
+        dx = global_pos.x() - self._resize_start_global.x()
+        dy = global_pos.y() - self._resize_start_global.y()
+        new_left, new_top = start.left(), start.top()
+        new_right, new_bottom = start.right(), start.bottom()
+        if left:
+            new_left = min(start.left() + dx, start.right() - (WINDOW_MIN_WIDTH - 1))
+        if right:
+            new_right = max(start.right() + dx, start.left() + (WINDOW_MIN_WIDTH - 1))
+        if top:
+            new_top = min(start.top() + dy, start.bottom() - (WINDOW_MIN_HEIGHT - 1))
+        if bottom:
+            new_bottom = max(start.bottom() + dy, start.top() + (WINDOW_MIN_HEIGHT - 1))
+        self.setGeometry(
+            new_left, new_top,
+            new_right - new_left + 1, new_bottom - new_top + 1,
+        )
+
+    def _save_window_size(self):
+        """把当前窗口宽高写入 settings.json，下次启动自动恢复。"""
+        try:
+            data = load_user_settings()
+            data["window_size"] = [self.width(), self.height()]
+            save_user_settings(data)
+        except OSError:
+            log.debug("保存窗口大小失败", exc_info=True)
+
     def mousePressEvent(self, event):
         if event.button() == Qt.LeftButton:
+            edges = self._resize_edges_at(event.pos())
+            if any(edges):
+                # 按在边缘/角落：开始缩放而不是拖动窗口
+                self._resize_edges = edges
+                self._resize_start_global = event.globalPos()
+                self._resize_start_geom = self.geometry()
+                self.drag_position = None
+                self.setCursor(self._cursor_for_edges(edges))
+                event.accept()
+                return
+            self._resize_edges = None
             self.drag_position = event.globalPos() - self.frameGeometry().topLeft()
             event.accept()
-            
+
     def mouseMoveEvent(self, event):
+        if self._resize_edges is not None and (event.buttons() & Qt.LeftButton):
+            self._perform_resize(event.globalPos())
+            event.accept()
+            return
         if event.buttons() == Qt.LeftButton and self.drag_position:
             self.move(event.globalPos() - self.drag_position)
             event.accept()
-            
+            return
+        if not event.buttons():
+            self._update_resize_cursor(event.pos())
+
+    def mouseReleaseEvent(self, event):
+        if self._resize_edges is not None:
+            self._resize_edges = None
+            self._save_window_size()
+            self._update_resize_cursor(event.pos())
+            event.accept()
+            return
+        if self.drag_position is not None:
+            self.drag_position = None
+            event.accept()
+
     def keyPressEvent(self, event):
         if event.key() == Qt.Key_Escape: 
             self.hide()

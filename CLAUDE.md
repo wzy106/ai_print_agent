@@ -15,7 +15,7 @@ python main.py stats --range 2026-12-01 2026-12-15  # 区间报表
 python main.py stats --backup                   # 备份到 backups/
 python main.py stats --prune-logs 30            # 清理旧日志
 python main.py stats --prune-orders 90          # 清理旧已取件/已取消订单
-python -m pytest test_watch_print.py test_print_engine.py test_orders_quote.py test_gui.py -q   # 56 用例
+python -m pytest test_watch_print.py test_print_engine.py test_orders_quote.py test_gui.py -q   # 57 用例
 ```
 
 ## 模块速查
@@ -26,9 +26,9 @@ python -m pytest test_watch_print.py test_print_engine.py test_orders_quote.py t
 - `watch_print.py`：后台监控。`FileTracker`（指纹去重/防抖/指数退避/死信熔断/`defer_retry()` 指数 5→60s 延后不消耗失败计数）、`PrintLogDB`、意图解析（文件名正则 + Ollama 文本/视觉 + 剪贴板文字/截图需求，不可用抛 `OllamaUnavailableError`）、`WatchService`（不可重试失败直接 dead；defer 延后重试）；CLI 未显式传参时读取 settings.json。
 - `quote.py`：页数（pypdf）、报价计算（双面 ceil(pages/2)，支持自定义 `prices`）、首页缩略图（pypdfium2/Pillow）。
 - `orders.py`：`OrderDB`（orders 表）。订单号 `YYYYMMDD-001`；状态 `pending_confirm / printed / picked / cancelled / failed`；`paid/paid_at` 收款字段（自动迁移）；`update_quote` / `update_total_price` / `set_paid` / `search_orders` / `summarize` / `export_orders_csv`；`find_failed_order` / `reopen_order` 重试幂等。
-- `floating_window.py`：PyQt5 GUI。`ParseWorker`/`ReprintWorker`、多文件队列、剪贴板文字与截图监听、确认框排队、`ConfirmPrintDialog`（改份数/颜色/单双面/本次打印机并实时重算）、`OrdersDialog`（搜索/取件/收款/改价/取消/重打/导出 CSV）、设置面板（目录/打印机/价格/Ollama/稳定等待/自动确认）、Ollama 健康检查、单实例、托盘图标 `assets/app.ico`、`main()`。
+- `floating_window.py`：PyQt5 GUI。`ParseWorker`/`ReprintWorker`、多文件队列、剪贴板文字与截图监听、确认框排队、`ConfirmPrintDialog`（改份数/颜色/单双面/本次打印机并实时重算）、`OrdersDialog`（搜索/取件/收款/改价/取消/重打/导出 CSV）、设置面板（目录/打印机/价格/Ollama/稳定等待/自动确认）、Ollama 健康检查、单实例、托盘图标 `assets/app.ico`、悬浮窗四边/四角拖拽缩放与 `window_size` 尺寸记忆、`main()`。
 - `check_db.py`：日志/订单 CLI（`--stats` 收款汇总、`--daily [日期]`、`--range START END`、`--backup`、`--prune-logs DAYS`、`--prune-orders DAYS`、`--status` 含 `cancelled`）；`main.py`：统一入口（gui/watch/stats）；`tools/`：图标与快捷方式脚本。
-- `test_gui.py`：离屏 GUI 自动化测试（`QT_QPA_PLATFORM=offscreen`），覆盖确认框、设置面板、订单台账。
+- `test_gui.py`：离屏 GUI 自动化测试（`QT_QPA_PLATFORM=offscreen`），覆盖确认框、设置面板、订单台账、悬浮窗缩放与尺寸持久化。
 - 数据：`print_logs.db`（print_logs + orders）；GUI 日志 `logs/app.log`；用户设置 `settings.json`（不入库）。
 
 ## 约定与易错点
