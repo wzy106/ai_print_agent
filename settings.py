@@ -47,6 +47,8 @@ SOURCE_OLLAMA_TEXT = "ollama_text"
 SOURCE_OLLAMA_VISION = "ollama_vision"
 SOURCE_CLIPBOARD_TEXT = "clipboard_text"
 SOURCE_CLIPBOARD_OLLAMA = "clipboard_ollama"
+SOURCE_SCREENSHOT_VISION = "screenshot_vision"
+SOURCE_REPRINT = "reprint"
 
 
 def load_user_settings() -> dict:
@@ -126,12 +128,35 @@ class Config:
     db_path: Path
     printer_name: str | None = None
     prices: dict[tuple[str, str], float] = field(default_factory=lambda: dict(PRICE_PER_SHEET))
+    auto_confirm: bool = False  # GUI：跳过确认框直接打印（默认关闭）
+
+
+def _user_float(user: dict, key: str, current: float, minimum: float) -> float:
+    value = user.get(key)
+    if value is None or isinstance(value, bool):
+        return current
+    try:
+        return max(minimum, float(value))
+    except (TypeError, ValueError):
+        return current
+
+
+def _user_int(user: dict, key: str, current: int, minimum: int, maximum: int | None = None) -> int:
+    value = user.get(key)
+    if value is None or isinstance(value, bool):
+        return current
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return current
+    parsed = max(minimum, parsed)
+    return min(maximum, parsed) if maximum is not None else parsed
 
 
 def default_config(**overrides) -> Config:
     """返回一份带默认值的 Config，可覆盖任意字段（GUI 与 CLI 共用）。
 
-    默认值之上会叠加 settings.json 中的用户设置（监控目录、指定打印机）。
+    默认值之上会叠加 settings.json 中的用户设置（监控目录、打印机、Ollama、确认策略等）。
     """
     values = dict(
         watch_dir=Path(DEFAULT_WATCH_DIR),
@@ -151,11 +176,22 @@ def default_config(**overrides) -> Config:
         db_path=Path(DEFAULT_DB_PATH),
         printer_name=None,
         prices=load_price_table(),
+        auto_confirm=False,
     )
     user = load_user_settings()
     if user.get("watch_dir"):
         values["watch_dir"] = Path(user["watch_dir"])
     if user.get("printer_name"):
         values["printer_name"] = user["printer_name"]
+    if isinstance(user.get("ollama_host"), str) and user["ollama_host"].strip():
+        values["ollama_host"] = user["ollama_host"].strip().rstrip("/")
+    if isinstance(user.get("ollama_model"), str) and user["ollama_model"].strip():
+        values["ollama_model"] = user["ollama_model"].strip()
+    if isinstance(user.get("ollama_vision_model"), str) and user["ollama_vision_model"].strip():
+        values["ollama_vision_model"] = user["ollama_vision_model"].strip()
+    values["ollama_timeout"] = _user_float(user, "ollama_timeout", values["ollama_timeout"], 1.0)
+    values["ollama_retries"] = _user_int(user, "ollama_retries", values["ollama_retries"], 1, 10)
+    values["stable_seconds"] = _user_float(user, "stable_seconds", values["stable_seconds"], 0.1)
+    values["auto_confirm"] = bool(user.get("auto_confirm", False))
     values.update(overrides)
     return Config(**values)

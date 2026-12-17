@@ -414,3 +414,58 @@ def test_watch_service_defer_does_not_consume_retry_budget(tmp_path, monkeypatch
     # 处于短冷却期，避免立即空转，但不会被熔断
     assert service.tracker.try_claim(key, fp) is False
     service.close()
+
+
+# 7. 本轮新增：defer 指数退避与剪贴板截图需求解析
+def test_file_tracker_defer_retry_exponential_backoff(tmp_path):
+    from watch_print import FileTracker, OLLAMA_DEFER_DELAY, OLLAMA_DEFER_CAP
+
+    f = tmp_path / "a.pdf"
+    f.write_bytes(b"content")
+    key = str(f)
+    tracker = FileTracker(ttl=60.0, max_entries=10)
+
+    delays = [tracker.defer_retry(key) for _ in range(6)]
+    assert delays[0] == OLLAMA_DEFER_DELAY
+    assert delays[:4] == [5.0, 10.0, 20.0, 40.0]
+    assert delays[4] == OLLAMA_DEFER_CAP and delays[5] == OLLAMA_DEFER_CAP
+    assert tracker.fail_count(key) == 0
+
+
+def test_analyze_screenshot_requirement_parses_vision_json(tmp_path, monkeypatch):
+    import watch_print
+    from settings import default_config
+
+    shot = tmp_path / "clip.png"
+    shot.write_bytes(b"fake-image-bytes")
+    captured = {}
+
+    def fake_request(host, method, path, payload, timeout):
+        captured["model"] = payload["model"]
+        captured["has_image"] = bool(payload.get("images"))
+        return {"response": '{"need_print": true, "copies": 3, "color": "color", "sides": "double"}'}
+
+    monkeypatch.setattr(watch_print, "_ollama_request", fake_request)
+    intent = watch_print.analyze_screenshot_requirement(shot, default_config())
+
+    assert intent is not None
+    assert intent.need_print is True
+    assert intent.copies == 3 and intent.color == "color" and intent.sides == "double"
+    assert intent.inferred is True
+    assert captured["has_image"] is True
+    assert captured["model"] == default_config().ollama_vision_model
+
+
+def test_analyze_screenshot_requirement_raises_when_ollama_unavailable(tmp_path, monkeypatch):
+    import watch_print
+    from settings import default_config
+
+    shot = tmp_path / "clip.png"
+    shot.write_bytes(b"fake-image-bytes")
+
+    def boom(*_args, **_kwargs):
+        raise watch_print.OllamaUnavailableError("无法连接 Ollama: refused")
+
+    monkeypatch.setattr(watch_print, "_ollama_request", boom)
+    with pytest.raises(watch_print.OllamaUnavailableError):
+        watch_print.analyze_screenshot_requirement(shot, default_config())

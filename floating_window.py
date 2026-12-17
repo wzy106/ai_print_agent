@@ -1,6 +1,7 @@
 import sys
 import re
 import time
+import tempfile
 import logging
 import threading
 import pythoncom
@@ -10,7 +11,7 @@ from PyQt5.QtWidgets import (
     QApplication, QWidget, QVBoxLayout, QHBoxLayout, QLabel, QListWidget,
     QPushButton, QMenu, QAction, QSystemTrayIcon, QGraphicsDropShadowEffect, QMessageBox,
     QDialog, QFormLayout, QLineEdit, QComboBox, QFileDialog, QDialogButtonBox,
-    QListWidgetItem, QSpinBox, QDoubleSpinBox,
+    QListWidgetItem, QSpinBox, QDoubleSpinBox, QCheckBox, QInputDialog,
 )
 from PyQt5.QtCore import Qt, QThread, pyqtSignal
 from PyQt5.QtGui import QColor, QIcon, QPixmap
@@ -25,7 +26,7 @@ from settings import (
     save_user_settings,
 )
 from watch_print import PrintLogDB, fetch_ollama_models, model_installed
-from pipeline import ConfirmDecision, process_file
+from pipeline import ConfirmDecision, process_file, reprint_order
 from quote import calc_quote
 from orders import (
     OrderDB, ORDER_CANCELLED, ORDER_FAILED, ORDER_PENDING,
@@ -39,11 +40,36 @@ global_print_engine = PrintEngine()
 # 全局配置：与后台监控共用 settings.default_config()，默认值只维护一处
 config = default_config()
 
+log = logging.getLogger("floating_window")
+
 # 意图关键词正则：用于过滤剪贴板里的垃圾信息，只有包含这些词才认为是“打印需求”
 INTENT_KEYWORDS = re.compile(r"(打印|彩|黑白|单面|双面|\d+份|[一二两三四五六七八九十]+份)")
 
 # 时间窗口（秒）：如果剪贴板变动超过这个时间，就认为是历史脏数据，不再与拖拽的文件绑定
 CLIPBOARD_TIMEOUT = 15.0
+
+# 剪贴板需求截图的临时保存目录
+CLIPBOARD_IMAGE_DIR = Path(tempfile.gettempdir()) / "AI_Print_Shop"
+
+
+def _save_clipboard_image(image) -> str | None:
+    """把剪贴板里的截图保存为临时 PNG，返回路径；同时顺带清理一天前的旧截图。"""
+    try:
+        CLIPBOARD_IMAGE_DIR.mkdir(parents=True, exist_ok=True)
+        now = time.time()
+        for old in CLIPBOARD_IMAGE_DIR.glob("clip_*.png"):
+            try:
+                if now - old.stat().st_mtime > 86400:
+                    old.unlink()
+            except OSError:
+                pass
+        path = CLIPBOARD_IMAGE_DIR / f"clip_{datetime.now().strftime('%Y%m%d_%H%M%S_%f')}.png"
+        if not image.save(str(path), "PNG"):
+            return None
+        return str(path)
+    except Exception:
+        log.exception("保存剪贴板截图失败")
+        return None
 
 
 # ==========================================
@@ -61,10 +87,11 @@ class ParseWorker(QThread):
     # 请求主线程弹出“打印前确认”对话框（携带报价/预览字典）
     confirm_requested = pyqtSignal(dict)
 
-    def __init__(self, file_path: str, requirement_text: str = None):
+    def __init__(self, file_path: str, requirement_text: str = None, requirement_image: str = None):
         super().__init__()
         self.file_path = file_path
         self.requirement_text = requirement_text
+        self.requirement_image = requirement_image
         self._confirm_event = threading.Event()
         self._confirm_result = ConfirmDecision(False, "")
 
@@ -81,12 +108,14 @@ class ParseWorker(QThread):
                 return
             # 独立开启数据库连接（防止多线程共享连接报错）
             db = PrintLogDB(config.db_path)
-            # 委托共享 pipeline：文字需求优先 → 正则/模型解析 → 报价确认 → 打印 → 落库
+            # 委托共享 pipeline：截图/文字需求优先 → 正则/模型解析 → 报价确认 → 打印 → 落库
+            confirm_callback = None if getattr(config, "auto_confirm", False) else self._request_confirm
             result = process_file(
                 path, config, global_print_engine, db,
                 requirement_text=self.requirement_text,
+                requirement_image=self.requirement_image,
                 cancel_check=self.isInterruptionRequested,
-                confirm_callback=self._request_confirm,
+                confirm_callback=confirm_callback,
             )
 
             if result.status == "failed":
@@ -146,7 +175,7 @@ class ParseWorker(QThread):
             "unit_price": quote.unit_price,
             "total_price": quote.total_price,
             "thumbnail": quote.thumbnail_path,
-            "requirement": self.requirement_text or "",
+            "requirement": self.requirement_text or ("（截图需求，由视觉模型识别）" if self.requirement_image else ""),
             "prices": dict(getattr(config, "prices", PRICE_PER_SHEET)),
         }
         self._confirm_event.clear()
@@ -159,10 +188,56 @@ class ParseWorker(QThread):
     def provide_confirm_result(
         self, confirmed: bool, customer: str = "",
         copies: int | None = None, color: str | None = None, sides: str | None = None,
+        printer: str | None = None,
     ) -> None:
-        """【主线程侧】确认框关闭后，把结果（含可选的参数修改）交还给等待中的工作线程。"""
-        self._confirm_result = ConfirmDecision(confirmed, customer, copies, color, sides)
+        """【主线程侧】确认框关闭后，把结果（含可选的参数修改与打印机）交还给等待中的工作线程。"""
+        self._confirm_result = ConfirmDecision(confirmed, customer, copies, color, sides, printer)
         self._confirm_event.set()
+
+
+class ReprintWorker(QThread):
+    """【重打后台线程】按订单台账里保存的参数重新执行一次打印，不阻塞界面。"""
+    result_ready = pyqtSignal(dict, str, str)
+
+    def __init__(self, order_no: str):
+        super().__init__()
+        self.order_no = order_no
+
+    def run(self):
+        pythoncom.CoInitialize()
+        db = None
+        orders = None
+        try:
+            db = PrintLogDB(config.db_path)
+            orders = OrderDB(config.db_path)
+            result = reprint_order(self.order_no, config, global_print_engine, db, orders_db=orders)
+            if result.status == "failed":
+                self.result_ready.emit({}, result.message, "failed")
+                return
+            row = orders.get_order(self.order_no)
+            file_name = row["file_name"] if row else self.order_no
+            res = {
+                "file": file_name,
+                "copies": result.intent.copies if result.intent else None,
+                "color": result.intent.color if result.intent else None,
+                "sides": result.intent.sides if result.intent else None,
+                "source": result.source,
+                "print_msg": result.message,
+                "output_path": result.output_path,
+                "order_no": result.order_no,
+                "pages": result.quote.pages if result.quote else None,
+                "total_price": result.quote.total_price if result.quote else None,
+            }
+            if result.status in ("fallback", "saved"):
+                self.result_ready.emit(res, result.message, result.status)
+            else:
+                self.result_ready.emit(res, "完成", "success")
+        except Exception as exc:
+            self.result_ready.emit({}, f"重打异常: {exc}", "failed")
+        finally:
+            if orders: orders.close()
+            if db: db.close()
+            pythoncom.CoUninitialize()
 
 
 # ==========================================
@@ -199,11 +274,11 @@ class OllamaHealthWorker(QThread):
 
 
 class SettingsDialog(QDialog):
-    """【设置面板】选择监控目录、指定打印机与报价表，保存到 settings.json 并即时生效。"""
+    """【设置面板】监控目录、打印机、报价表、Ollama 模型与自动确认策略，保存到 settings.json 并即时生效。"""
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle("打印管家设置")
-        self.resize(440, 320)
+        self.resize(470, 660)
         form = QFormLayout(self)
 
         self.dir_edit = QLineEdit(str(config.watch_dir))
@@ -218,10 +293,35 @@ class SettingsDialog(QDialog):
         self.printer_combo.addItem("自动（优先系统默认打印机）", "")
         for name in _list_printers():
             self.printer_combo.addItem(name, name)
+        if config.printer_name and self.printer_combo.findData(config.printer_name) < 0:
+            self.printer_combo.addItem(config.printer_name, config.printer_name)
         index = self.printer_combo.findData(config.printer_name or "")
         if index >= 0:
             self.printer_combo.setCurrentIndex(index)
         form.addRow("指定打印机", self.printer_combo)
+
+        self.ollama_host_edit = QLineEdit(config.ollama_host)
+        form.addRow("Ollama 地址", self.ollama_host_edit)
+        self.ollama_model_edit = QLineEdit(config.ollama_model)
+        form.addRow("文本模型", self.ollama_model_edit)
+        self.ollama_vision_edit = QLineEdit(config.ollama_vision_model)
+        form.addRow("视觉模型", self.ollama_vision_edit)
+        self.ollama_timeout_spin = QDoubleSpinBox()
+        self.ollama_timeout_spin.setRange(1.0, 600.0)
+        self.ollama_timeout_spin.setDecimals(1)
+        self.ollama_timeout_spin.setSuffix(" 秒")
+        self.ollama_timeout_spin.setValue(float(config.ollama_timeout))
+        form.addRow("Ollama 超时", self.ollama_timeout_spin)
+        self.ollama_retries_spin = QSpinBox()
+        self.ollama_retries_spin.setRange(1, 10)
+        self.ollama_retries_spin.setValue(int(config.ollama_retries))
+        form.addRow("模型调用重试", self.ollama_retries_spin)
+        self.stable_spin = QDoubleSpinBox()
+        self.stable_spin.setRange(0.1, 10.0)
+        self.stable_spin.setDecimals(1)
+        self.stable_spin.setSuffix(" 秒")
+        self.stable_spin.setValue(float(config.stable_seconds))
+        form.addRow("文件稳定等待", self.stable_spin)
 
         prices = getattr(config, "prices", PRICE_PER_SHEET)
         price_labels = {
@@ -240,6 +340,11 @@ class SettingsDialog(QDialog):
             self.price_spins[pair] = spin
             form.addRow(label, spin)
 
+        self.auto_confirm_check = QCheckBox("跳过确认框，拖入文件后直接打印（谨慎开启）")
+        self.auto_confirm_check.setChecked(bool(getattr(config, "auto_confirm", False)))
+        self.auto_confirm_check.setToolTip("开启后不再弹出缩略图/报价确认框；建议仅在完全信任文件名与复制需求时使用。")
+        form.addRow("自动确认", self.auto_confirm_check)
+
         buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         buttons.accepted.connect(self._save)
         buttons.rejected.connect(self.reject)
@@ -251,9 +356,27 @@ class SettingsDialog(QDialog):
             self.dir_edit.setText(path)
 
     def _save(self):
+        global config
+        auto_confirm = self.auto_confirm_check.isChecked()
+        if auto_confirm and not getattr(config, "auto_confirm", False):
+            reply = QMessageBox.question(
+                self, "确认开启自动打印",
+                "开启后，拖入文件并识别到需求时会跳过确认框直接出纸。\n确定要开启吗？",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+            )
+            if reply != QMessageBox.Yes:
+                return
+
         data = load_user_settings()
         data["watch_dir"] = self.dir_edit.text().strip()
         data["printer_name"] = self.printer_combo.currentData() or ""
+        data["ollama_host"] = self.ollama_host_edit.text().strip().rstrip("/")
+        data["ollama_model"] = self.ollama_model_edit.text().strip()
+        data["ollama_vision_model"] = self.ollama_vision_edit.text().strip()
+        data["ollama_timeout"] = round(self.ollama_timeout_spin.value(), 2)
+        data["ollama_retries"] = int(self.ollama_retries_spin.value())
+        data["stable_seconds"] = round(self.stable_spin.value(), 2)
+        data["auto_confirm"] = auto_confirm
         data["prices"] = {
             PRICE_KEYS[pair]: round(spin.value(), 4) for pair, spin in self.price_spins.items()
         }
@@ -264,7 +387,6 @@ class SettingsDialog(QDialog):
             return
 
         # 重新加载全局配置并即时生效
-        global config
         config = default_config()
         global_print_engine.set_preferred_printer(config.printer_name)
         self.accept()
@@ -278,13 +400,14 @@ class ConfirmPrintDialog(QDialog):
     def __init__(self, data: dict, parent=None):
         super().__init__(parent)
         self.setWindowTitle("打印前确认")
-        self.resize(400, 540)
+        self.resize(420, 590)
         self.customer_name = ""
         self._pages = int(data.get("pages") or 1)
         self._prices = data.get("prices") or PRICE_PER_SHEET
         self.copies = int(data.get("copies") or 1)
         self.color = data.get("color") if data.get("color") in ("mono", "color") else "mono"
         self.sides = data.get("sides") if data.get("sides") in ("single", "double") else "single"
+        self.printer: str | None = None
         layout = QVBoxLayout(self)
 
         title = QLabel(f"订单 {data.get('order_no', '')} · {data.get('file', '')}")
@@ -327,6 +450,22 @@ class ConfirmPrintDialog(QDialog):
         params.addWidget(self.sides_combo)
         layout.addLayout(params)
 
+        # 本次任务的打印机选择：自动（跟随设置指定/系统默认）或现场手动指定
+        printer_row = QHBoxLayout()
+        printer_row.addWidget(QLabel("本次打印机："))
+        self.printer_combo = QComboBox()
+        self.printer_combo.addItem("自动（设置指定/系统默认）", "")
+        printers = data.get("printers")
+        if printers is None:
+            printers = _list_printers()
+        for name in printers:
+            self.printer_combo.addItem(name, name)
+        if config.printer_name and self.printer_combo.findData(config.printer_name) < 0:
+            self.printer_combo.addItem(config.printer_name, config.printer_name)
+        printer_row.addWidget(self.printer_combo, 1)
+        self.printer_combo.currentIndexChanged.connect(self._recalc)
+        layout.addLayout(printer_row)
+
         self.info_label = QLabel()
         self.info_label.setStyleSheet("font-size: 13px; padding: 6px 0;")
         layout.addWidget(self.info_label)
@@ -357,6 +496,7 @@ class ConfirmPrintDialog(QDialog):
         self.copies = self.copies_spin.value()
         self.color = self.color_combo.currentData() or "mono"
         self.sides = self.sides_combo.currentData() or "single"
+        self.printer = self.printer_combo.currentData() or None
         quote = calc_quote(self._pages, self.copies, self.color, self.sides, prices=self._prices)
         color_text = "彩色" if quote.color == "color" else "黑白"
         sides_text = "双面" if quote.sides == "double" else "单面"
@@ -369,15 +509,18 @@ class ConfirmPrintDialog(QDialog):
 
     def _on_accept(self):
         self.customer_name = self.customer_edit.text().strip()
+        self.printer = self.printer_combo.currentData() or None
         self.accept()
 
 
 class OrdersDialog(QDialog):
-    """【订单台账】查看/搜索订单、按状态筛选、标记已取件、标记收款并导出 CSV。"""
+    """【订单台账】查看/搜索订单、按状态筛选、标记已取件/收款、改价、取消、重打并导出 CSV。"""
+    reprint_requested = pyqtSignal(str)
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle("订单台账")
-        self.resize(640, 520)
+        self.resize(760, 560)
         self.orders_db = OrderDB(config.db_path)
         layout = QVBoxLayout(self)
 
@@ -408,17 +551,30 @@ class OrdersDialog(QDialog):
         self.order_list.setWordWrap(True)
         layout.addWidget(self.order_list)
 
-        bottom = QHBoxLayout()
+        action_row = QHBoxLayout()
         picked_btn = QPushButton("标记已取件")
         picked_btn.clicked.connect(self.mark_picked)
         paid_btn = QPushButton("标记已收款")
         paid_btn.clicked.connect(self.mark_paid)
+        price_btn = QPushButton("修改价格")
+        price_btn.clicked.connect(self.update_price)
+        cancel_btn = QPushButton("取消订单")
+        cancel_btn.clicked.connect(self.cancel_order)
+        action_row.addWidget(picked_btn)
+        action_row.addWidget(paid_btn)
+        action_row.addWidget(price_btn)
+        action_row.addWidget(cancel_btn)
+        action_row.addStretch()
+        layout.addLayout(action_row)
+
+        bottom = QHBoxLayout()
+        reprint_btn = QPushButton("重打此单")
+        reprint_btn.clicked.connect(self.request_reprint)
         export_btn = QPushButton("导出 CSV")
         export_btn.clicked.connect(self.export_csv)
         close_btn = QPushButton("关闭")
         close_btn.clicked.connect(self.accept)
-        bottom.addWidget(picked_btn)
-        bottom.addWidget(paid_btn)
+        bottom.addWidget(reprint_btn)
         bottom.addWidget(export_btn)
         bottom.addStretch()
         bottom.addWidget(close_btn)
@@ -449,6 +605,7 @@ class OrdersDialog(QDialog):
             item.setData(Qt.UserRole, row["order_no"])
             item.setData(Qt.UserRole + 1, row["status"])
             item.setData(Qt.UserRole + 2, bool(row["paid"]))
+            item.setData(Qt.UserRole + 3, float(row["total_price"]))
             self.order_list.addItem(item)
         summary = self.orders_db.summarize(keyword=keyword, status=status)
         pending_rows = self.orders_db.search_orders(status=ORDER_PRINTED, limit=500)
@@ -485,6 +642,55 @@ class OrdersDialog(QDialog):
             return
         self.orders_db.set_paid(order_no, True)
         self.refresh()
+
+    def update_price(self):
+        item = self.order_list.currentItem()
+        if item is None:
+            QMessageBox.information(self, "提示", "请先选中一条订单")
+            return
+        order_no = item.data(Qt.UserRole)
+        current = float(item.data(Qt.UserRole + 3) or 0.0)
+        value, ok = QInputDialog.getDouble(
+            self, "修改订单价格", f"订单 {order_no} 的新总价（元）：", current, 0.0, 99999.0, 2,
+        )
+        if not ok:
+            return
+        self.orders_db.update_total_price(order_no, value)
+        self.refresh()
+
+    def cancel_order(self):
+        item = self.order_list.currentItem()
+        if item is None:
+            QMessageBox.information(self, "提示", "请先选中一条订单")
+            return
+        order_no = item.data(Qt.UserRole)
+        status = item.data(Qt.UserRole + 1)
+        if status == ORDER_CANCELLED:
+            QMessageBox.information(self, "提示", "该订单已经取消")
+            return
+        reply = QMessageBox.question(
+            self, "取消订单", f"确定取消订单 {order_no} 吗？",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+        )
+        if reply != QMessageBox.Yes:
+            return
+        self.orders_db.set_status(order_no, ORDER_CANCELLED)
+        self.refresh()
+
+    def request_reprint(self):
+        item = self.order_list.currentItem()
+        if item is None:
+            QMessageBox.information(self, "提示", "请先选中一条订单")
+            return
+        order_no = item.data(Qt.UserRole)
+        reply = QMessageBox.question(
+            self, "重打订单",
+            f"确定按订单 {order_no} 保存的文件与份数/颜色/单双面重新打印吗？",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+        )
+        if reply != QMessageBox.Yes:
+            return
+        self.reprint_requested.emit(order_no)
 
     def export_csv(self):
         keyword, status = self._current_filter()
@@ -526,7 +732,9 @@ class FloatingWindow(QWidget):
 
         # 【核心属性】记录最后一次剪贴板发生变动的时间戳
         self.last_clipboard_time = 0.0
-        
+        self.last_clipboard_image_path: str | None = None
+        self.last_clipboard_image_time = 0.0
+
         self.initUI()
         self.init_clipboard()
         self.init_tray()
@@ -589,7 +797,7 @@ class FloatingWindow(QWidget):
         layout.addWidget(self.drop_area)
 
         # 手动兜底读取按钮
-        self.manual_btn = QPushButton("📋 手动读取剪贴板文字")
+        self.manual_btn = QPushButton("📋 手动读取需求（文字/截图）")
         self.manual_btn.setStyleSheet("""
             QPushButton { background-color: #333; color: white; border-radius: 5px; padding: 5px; font-size: 12px; }
             QPushButton:hover { background-color: #444; }
@@ -630,10 +838,20 @@ class FloatingWindow(QWidget):
         SettingsDialog(self).exec_()
 
     def open_orders(self):
-        """打开订单台账对话框（筛选状态、标记已取件）。"""
+        """打开订单台账对话框（筛选/搜索/改价/取消/重打/收款/导出）。"""
         dialog = OrdersDialog(self)
+        dialog.reprint_requested.connect(self.start_reprint)
         dialog.exec_()
         dialog.orders_db.close()
+
+    def start_reprint(self, order_no: str):
+        """从订单台账发起重打任务（后台线程执行，不阻塞台账窗口）。"""
+        worker = ReprintWorker(order_no)
+        worker.result_ready.connect(self.on_parse_finished)
+        worker.finished.connect(self._on_worker_finished)
+        self._workers.add(worker)
+        self.update_status(f"⚙️ 正在重打订单 {order_no}...", "#ffaa00")
+        worker.start()
 
     def init_clipboard(self):
         """【初始化剪贴板监听】一旦系统剪贴板发生改变，立刻触发"""
@@ -693,12 +911,29 @@ class FloatingWindow(QWidget):
     # 核心事件监听（剪贴板与拖拽）
     # ==========================================
     def on_clipboard_changed(self):
-        """【自动监听】剪贴板变化触发，如果有需求文字且有待处理文件，立刻批量绑定"""
+        """【自动监听】剪贴板变化触发：文字需求按关键词绑定；截图需求交给视觉模型识别。"""
+        mime = self.clipboard.mimeData()
+        if mime is not None and mime.hasImage():
+            image = self.clipboard.image()
+            if not image.isNull():
+                saved = _save_clipboard_image(image)
+                if saved:
+                    self.last_clipboard_image_path = saved
+                    self.last_clipboard_image_time = time.time()
+                    if self.pending_files:
+                        files = self.pending_files
+                        self.pending_files = []
+                        self.task_list.insertItem(0, f"📷 自动结合刚复制的截图需求（{len(files)} 个文件）")
+                        self._trigger_batch(files, None, requirement_image=saved)
+                        self.update_status(f"⚙️ 正在识别截图需求（{len(files)} 个文件）...", "#ffaa00")
+                return
+
         text = self.clipboard.text().strip()
         if not text: return
 
-        # 【极其重要】只要剪贴板变动，立刻打上新鲜的时间戳
+        # 【极其重要】只要剪贴板变动，立刻打上新鲜的时间戳；新的文字覆盖旧的截图记录
         self.last_clipboard_time = time.time()
+        self.last_clipboard_image_path = None
 
         if INTENT_KEYWORDS.search(text) and self.pending_files:
             files = self.pending_files
@@ -707,14 +942,27 @@ class FloatingWindow(QWidget):
             self.update_status(f"⚙️ 正在解析（{len(files)} 个文件）...", "#ffaa00")
 
     def manual_read_clipboard(self):
-        """【手动兜底】防止被输入法拦截信号"""
+        """【手动兜底】防止被输入法拦截信号；支持文字需求或聊天截图。"""
         if not self.pending_files:
             QMessageBox.warning(self, "提示", "请先拖入一个或多个文件！")
             return
 
+        mime = self.clipboard.mimeData()
+        if mime is not None and mime.hasImage() and not self.clipboard.image().isNull():
+            saved = _save_clipboard_image(self.clipboard.image())
+            if saved:
+                self.last_clipboard_image_path = saved
+                self.last_clipboard_image_time = time.time()
+                self.task_list.addItem("📷 手动捕获：剪贴板截图需求")
+                files = self.pending_files
+                self.pending_files = []
+                self._trigger_batch(files, None, requirement_image=saved)
+                self.update_status(f"⚙️ 正在识别截图需求（{len(files)} 个文件）...", "#ffaa00")
+                return
+
         text = self.clipboard.text().strip()
         if not text:
-            QMessageBox.warning(self, "提示", "剪贴板是空的，请去微信复制客户的文字要求。")
+            QMessageBox.warning(self, "提示", "剪贴板是空的，请去微信复制客户的文字要求或截图。")
             return
 
         self.task_list.addItem(f"📋 手动捕获：{text}")
@@ -750,32 +998,43 @@ class FloatingWindow(QWidget):
             for file_path in added:
                 self.task_list.insertItem(0, f"📥 已接收：{Path(file_path).name}")
 
-            # 先检查剪贴板里有没有关键词，以及这个复制动作是否发生在 15 秒以内
+            # 先检查剪贴板里有没有新鲜的文字需求；没有则看是否有新鲜的截图需求
             clip_text = self.clipboard.text().strip()
             current_time = time.time()
+            image_path = self.last_clipboard_image_path
+            has_recent_image = (
+                bool(image_path) and Path(image_path).is_file()
+                and (current_time - self.last_clipboard_image_time < CLIPBOARD_TIMEOUT)
+            )
             if INTENT_KEYWORDS.search(clip_text) and (current_time - self.last_clipboard_time < CLIPBOARD_TIMEOUT):
                 files = self.pending_files
                 self.pending_files = []
                 self.task_list.addItem(f"📋 自动结合刚复制的需求：{clip_text}（{len(files)} 个文件）")
                 self._trigger_batch(files, clip_text)
                 self.update_status(f"⚙️ 正在解析（{len(files)} 个文件）...", "#ffaa00")
+            elif has_recent_image:
+                files = self.pending_files
+                self.pending_files = []
+                self.task_list.addItem(f"📷 自动结合刚复制的截图需求（{len(files)} 个文件）")
+                self._trigger_batch(files, None, requirement_image=image_path)
+                self.update_status(f"⚙️ 正在识别截图需求（{len(files)} 个文件）...", "#ffaa00")
             else:
                 # 没有关键词或复制时间超过 15 秒（历史脏数据），走黄灯等待需求文字
                 self.update_status(f"🟡 等待需求文字（待处理 {len(self.pending_files)} 个文件）", "#ffff00")
 
             event.acceptProposedAction()
 
-    def _trigger_batch(self, files: list[str], text: str | None = None):
-        """为队列里的每个文件各启动一个后台任务（共享同一份需求文字）。"""
+    def _trigger_batch(self, files: list[str], text: str | None = None, requirement_image: str | None = None):
+        """为队列里的每个文件各启动一个后台任务（共享同一份需求文字或截图）。"""
         for file_path in files:
-            self.trigger_processing(file_path, text)
+            self.trigger_processing(file_path, text, requirement_image=requirement_image)
 
     # ==========================================
     # 线程调度与 UI 更新
     # ==========================================
-    def trigger_processing(self, file_path, text=None):
+    def trigger_processing(self, file_path, text=None, requirement_image=None):
         """【启动后厨】把任务丢进集合，并启动它"""
-        worker = ParseWorker(file_path, text)
+        worker = ParseWorker(file_path, text, requirement_image=requirement_image)
         worker.result_ready.connect(self.on_parse_finished)
         worker.confirm_requested.connect(self.on_confirm_requested)
         # 监听 QThread 内置 finished：在 run() 完全结束后（含 finally 收尾）再由主线程清理引用
@@ -786,7 +1045,7 @@ class FloatingWindow(QWidget):
     def _on_worker_finished(self):
         """【线程收尾】线程真正结束后从集合移除并安排销毁，避免 QThread 运行中被 GC 崩溃"""
         worker = self.sender()
-        if isinstance(worker, ParseWorker):
+        if isinstance(worker, (ParseWorker, ReprintWorker)):
             self._workers.discard(worker)
             worker.deleteLater()
 
@@ -811,7 +1070,7 @@ class FloatingWindow(QWidget):
                 accepted = dialog.exec_() == QDialog.Accepted
                 customer = dialog.customer_name if accepted else ""
                 worker.provide_confirm_result(
-                    accepted, customer, dialog.copies, dialog.color, dialog.sides,
+                    accepted, customer, dialog.copies, dialog.color, dialog.sides, dialog.printer,
                 )
                 if accepted:
                     self.update_status("⚙️ 正在打印...", "#ffaa00")

@@ -10,10 +10,14 @@
     python check_db.py --orders --order-status printed
     python check_db.py --daily              # 今日对账日报
     python check_db.py --daily 2026-12-15   # 指定日期对账日报
+    python check_db.py --range 2026-12-01 2026-12-15  # 区间报表
+    python check_db.py --backup             # 备份数据库到 backups/
+    python check_db.py --prune-logs 30      # 清理 30 天前的处理日志
+    python check_db.py --prune-orders 90    # 清理 90 天前的已取件/已取消订单
 """
 import argparse
 import sqlite3
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from orders import ORDER_STATUS_LABELS
@@ -182,6 +186,83 @@ def print_daily(conn: sqlite3.Connection, date: str) -> None:
                 print(f"  {row['status']:<10} {row['total']}")
 
 
+def print_range(conn: sqlite3.Connection, start: str, end: str) -> None:
+    """按日期区间（含首尾）输出订单与日志汇总。"""
+    print(f"=== 区间报表 {start} ~ {end} ===")
+    tables = {row["name"] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    if "orders" in tables:
+        order_cols = {row["name"] for row in conn.execute("PRAGMA table_info(orders)")}
+        rows = conn.execute(
+            "SELECT status, COUNT(*) AS total, COALESCE(SUM(total_price), 0) AS amount "
+            "FROM orders WHERE substr(created_at, 1, 10) BETWEEN ? AND ? "
+            "GROUP BY status ORDER BY total DESC",
+            (start, end),
+        ).fetchall()
+        if rows:
+            count = sum(row["total"] for row in rows)
+            amount = sum(row["amount"] for row in rows)
+            print(f"订单合计: {count} 单 | 金额 ¥{amount:.2f}")
+            for row in rows:
+                label = ORDER_STATUS_LABELS.get(row["status"], row["status"])
+                print(f"  {label:<10} {row['total']} 单 | 金额 ¥{row['amount']:.2f}")
+        else:
+            print("区间内无订单。")
+        if "paid" in order_cols:
+            money = conn.execute(
+                "SELECT "
+                "COALESCE(SUM(CASE WHEN paid = 1 THEN total_price ELSE 0 END), 0) AS paid, "
+                "COALESCE(SUM(CASE WHEN paid = 0 AND status IN ('printed', 'picked') "
+                "THEN total_price ELSE 0 END), 0) AS unpaid "
+                "FROM orders WHERE substr(created_at, 1, 10) BETWEEN ? AND ?",
+                (start, end),
+            ).fetchone()
+            print(f"收款汇总: 已收 ¥{money['paid']:.2f} | 待收 ¥{money['unpaid']:.2f}")
+    log_columns = {row["name"] for row in conn.execute("PRAGMA table_info(print_logs)")}
+    if log_columns and "created_at" in log_columns:
+        log_rows = conn.execute(
+            "SELECT status, COUNT(*) AS total FROM print_logs "
+            "WHERE substr(created_at, 1, 10) BETWEEN ? AND ? GROUP BY status ORDER BY total DESC",
+            (start, end),
+        ).fetchall()
+        if log_rows:
+            print("处理日志:")
+            for row in log_rows:
+                print(f"  {row['status']:<10} {row['total']}")
+
+
+def backup_database(conn: sqlite3.Connection, dest: Path) -> Path:
+    """使用 SQLite 在线备份 API 生成一致性快照（兼容 WAL 模式）。"""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    target = sqlite3.connect(str(dest))
+    try:
+        conn.backup(target)
+    finally:
+        target.close()
+    return dest
+
+
+def prune_logs(conn: sqlite3.Connection, days: int) -> int:
+    """删除早于 N 天的 print_logs 记录，返回删除行数。"""
+    cutoff = (datetime.now().date() - timedelta(days=max(0, days))).isoformat()
+    cur = conn.execute("DELETE FROM print_logs WHERE substr(created_at, 1, 10) < ?", (cutoff,))
+    conn.commit()
+    return max(0, cur.rowcount)
+
+
+def prune_orders(conn: sqlite3.Connection, days: int) -> int:
+    """删除早于 N 天的已取件/已取消订单，返回删除行数（未取件/待确认订单不会被删）。"""
+    tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    if "orders" not in tables:
+        return 0
+    cutoff = (datetime.now().date() - timedelta(days=max(0, days))).isoformat()
+    cur = conn.execute(
+        "DELETE FROM orders WHERE status IN ('picked', 'cancelled') AND substr(created_at, 1, 10) < ?",
+        (cutoff,),
+    )
+    conn.commit()
+    return max(0, cur.rowcount)
+
+
 def print_recent(conn: sqlite3.Connection, limit: int, status: str | None, date: str | None) -> None:
     columns = {row["name"] for row in conn.execute("PRAGMA table_info(print_logs)")}
     if not columns:
@@ -230,6 +311,10 @@ def main() -> int:
         "--daily", nargs="?", const="__today__", default=None, metavar="DATE",
         help="打印对账日报（默认今天，可指定 YYYY-MM-DD）",
     )
+    parser.add_argument("--range", nargs=2, metavar=("START", "END"), help="按日期区间输出报表（YYYY-MM-DD）")
+    parser.add_argument("--backup", action="store_true", help="把数据库备份到 backups/ 目录")
+    parser.add_argument("--prune-logs", type=int, metavar="DAYS", help="删除 N 天前的处理日志")
+    parser.add_argument("--prune-orders", type=int, metavar="DAYS", help="删除 N 天前的已取件/已取消订单")
     args = parser.parse_args()
 
     if not DB_PATH.exists():
@@ -238,17 +323,34 @@ def main() -> int:
 
     conn = connect()
     try:
-        if args.daily is not None:
+        maintenance = False
+        if args.backup:
+            dest = DB_PATH.parent / "backups" / f"print_logs_{datetime.now().strftime('%Y%m%d_%H%M%S')}.db"
+            backup_database(conn, dest)
+            print(f"已备份数据库：{dest}")
+            maintenance = True
+        if args.prune_logs is not None:
+            deleted = prune_logs(conn, args.prune_logs)
+            print(f"已清理 {deleted} 条早于 {args.prune_logs} 天的处理日志")
+            maintenance = True
+        if args.prune_orders is not None:
+            deleted = prune_orders(conn, args.prune_orders)
+            print(f"已清理 {deleted} 条早于 {args.prune_orders} 天的已取件/已取消订单")
+            maintenance = True
+
+        if args.range:
+            print_range(conn, args.range[0], args.range[1])
+        elif args.daily is not None:
             date = datetime.now().strftime("%Y-%m-%d") if args.daily == "__today__" else args.daily
             print_daily(conn, date)
         elif args.stats:
             print_stats(conn)
         elif args.orders:
             print_orders(conn, max(1, args.limit), args.order_status)
-        else:
+        elif not maintenance:
             print_recent(conn, max(1, args.limit), args.status, args.date)
-    except sqlite3.Error as exc:
-        print(f"查询失败：{exc}")
+    except (sqlite3.Error, OSError) as exc:
+        print(f"操作失败：{exc}")
         return 1
     finally:
         conn.close()

@@ -1,6 +1,7 @@
 import sqlite3
 from pathlib import Path
 
+import pytest
 from pypdf import PdfWriter
 
 from orders import (
@@ -30,14 +31,16 @@ class FakeEngine:
         self.executed = False
         self.prepared_passed = None
         self.executed_intent = None
+        self.printer_passed = None
 
     def prepare_pdf(self, path):
         return str(self.prepared)
 
-    def execute(self, path, intent, prepared_pdf=None):
+    def execute(self, path, intent, prepared_pdf=None, printer=None):
         self.executed = True
         self.prepared_passed = prepared_pdf
         self.executed_intent = intent
+        self.printer_passed = printer
         return ProcessResult(status=self.status, mode=self.mode, message="ok")
 
 
@@ -400,3 +403,217 @@ def test_orderdb_migrates_paid_columns(tmp_path):
     cols = {row["name"] for row in db._conn.execute("PRAGMA table_info(orders)")}
     assert {"paid", "paid_at"} <= cols
     db.close()
+
+
+# 8. 本轮新增：截图需求 / 指定打印机 / 重打 / 改价 / 数据维护
+def test_pipeline_requirement_image_uses_vision_intent(tmp_path, monkeypatch):
+    import watch_print
+
+    target = tmp_path / "photo.jpg"
+    target.write_bytes(b"fake-image")
+    shot = tmp_path / "clip.png"
+    shot.write_bytes(b"fake-shot")
+    db_path = tmp_path / "app.db"
+    db = PrintLogDB(db_path)
+    engine = FakeEngine(tmp_path, pages=2)
+    seen = {}
+
+    def fake_screenshot(image_path, config):
+        seen["image"] = str(image_path)
+        return watch_print.PrintIntent(
+            need_print=True, copies=2, color="color", sides="double", inferred=True,
+        )
+
+    monkeypatch.setattr(watch_print, "analyze_screenshot_requirement", fake_screenshot)
+    result = process_file(
+        target, default_config(db_path=db_path), engine, db, requirement_image=str(shot),
+    )
+    db.close()
+
+    assert seen["image"] == str(shot)
+    assert result.status == "success"
+    assert result.source == "screenshot_vision"
+    assert result.intent.copies == 2 and result.intent.color == "color"
+    assert result.quote.total_price == 7.0  # 3.5/张 × 1张 × 2份
+
+
+def test_pipeline_screenshot_ollama_unavailable_defers(tmp_path, monkeypatch):
+    import watch_print
+
+    target = tmp_path / "photo.jpg"
+    target.write_bytes(b"fake-image")
+    db_path = tmp_path / "app.db"
+    db = PrintLogDB(db_path)
+
+    def unavailable(*_args, **_kwargs):
+        raise watch_print.OllamaUnavailableError("无法连接 Ollama")
+
+    monkeypatch.setattr(watch_print, "analyze_screenshot_requirement", unavailable)
+    result = process_file(
+        target, default_config(db_path=db_path), engine=None, db=db,
+        requirement_image=str(tmp_path / "clip.png"),
+    )
+    db.close()
+    assert result.status == "failed"
+    assert result.defer is True
+
+
+def test_pipeline_confirm_printer_override_passed_to_engine(tmp_path):
+    target = tmp_path / "文档_1份_黑白_单面.pdf"
+    target.write_bytes(b"fake")
+    db_path = tmp_path / "app.db"
+    db = PrintLogDB(db_path)
+    orders = OrderDB(db_path)
+    engine = FakeEngine(tmp_path, pages=1)
+
+    result = process_file(
+        target, default_config(db_path=db_path), engine, db, orders_db=orders,
+        confirm_callback=lambda quote, order_no: ConfirmDecision(True, "", printer="前台彩打"),
+    )
+    assert result.status == "success"
+    assert engine.printer_passed == "前台彩打"
+    orders.close()
+    db.close()
+
+
+def test_reprint_order_reuses_saved_params_and_logs(tmp_path):
+    from pipeline import reprint_order
+
+    target = tmp_path / "合同_1份_黑白_单面.pdf"
+    target.write_bytes(b"fake")
+    db_path = tmp_path / "app.db"
+    db = PrintLogDB(db_path)
+    orders = OrderDB(db_path)
+    intent = PrintIntent(need_print=True, copies=2, color="color", sides="double")
+    quote = calc_quote(3, 2, "color", "double")
+    order_no = orders.create_order(
+        file_name=target.name, file_path=str(target), requirement="彩印双面",
+        intent=intent, quote=quote, customer="张三",
+    )
+    orders.set_status(order_no, ORDER_PICKED)
+
+    engine = FakeEngine(tmp_path, pages=3, status="success", mode="B")
+    result = reprint_order(order_no, default_config(db_path=db_path), engine, db, orders_db=orders)
+
+    assert result.status == "success"
+    assert result.source == "reprint"
+    assert engine.executed is True
+    assert engine.executed_intent.copies == 2
+    assert engine.executed_intent.color == "color"
+    assert engine.executed_intent.sides == "double"
+    row = orders.get_order(order_no)
+    assert row["status"] == ORDER_PRINTED
+    assert row["customer"] == "张三"
+
+    conn = sqlite3.connect(db_path)
+    conn.row_factory = sqlite3.Row
+    log = conn.execute("SELECT * FROM print_logs ORDER BY id DESC LIMIT 1").fetchone()
+    conn.close()
+    assert log["source"] == "reprint"
+    assert log["order_no"] == order_no
+    assert log["status"] == "success"
+    orders.close()
+    db.close()
+
+
+def test_reprint_order_missing_file_fails(tmp_path):
+    from pipeline import reprint_order
+
+    db_path = tmp_path / "app.db"
+    db = PrintLogDB(db_path)
+    orders = OrderDB(db_path)
+    intent = PrintIntent(need_print=True, copies=1, color="mono", sides="single")
+    order_no = orders.create_order(
+        file_name="gone.pdf", file_path=str(tmp_path / "gone.pdf"), requirement="",
+        intent=intent, quote=calc_quote(1, 1, "mono", "single"),
+    )
+    engine = FakeEngine(tmp_path, pages=1)
+    result = reprint_order(order_no, default_config(db_path=db_path), engine, db, orders_db=orders)
+    assert result.status == "failed"
+    assert result.retryable is False
+    assert engine.executed is False
+    orders.close()
+    db.close()
+
+
+def test_orderdb_update_total_price_and_validation(tmp_path):
+    db = OrderDB(tmp_path / "orders.db")
+    intent = PrintIntent(need_print=True, copies=1, color="mono", sides="single")
+    order_no = db.create_order(
+        file_name="a.pdf", file_path="C:/a.pdf", requirement="",
+        intent=intent, quote=calc_quote(2, 1, "mono", "single"),
+    )
+    db.update_total_price(order_no, 0.8)
+    assert db.get_order(order_no)["total_price"] == 0.8
+    with pytest.raises(ValueError):
+        db.update_total_price(order_no, -1)
+    with pytest.raises(ValueError):
+        db.update_total_price(order_no, True)
+    db.close()
+
+
+def test_default_config_reads_extended_user_settings(tmp_path, monkeypatch):
+    import settings
+
+    fake_settings = tmp_path / "settings.json"
+    fake_settings.write_text(
+        '{"ollama_host": "http://192.168.1.9:11434/", "ollama_model": "qwen-test",'
+        ' "ollama_vision_model": "vl-test", "ollama_timeout": 12, "ollama_retries": 2,'
+        ' "stable_seconds": 0.3, "auto_confirm": true}',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(settings, "SETTINGS_FILE", fake_settings)
+    cfg = settings.default_config(db_path=tmp_path / "x.db")
+    assert cfg.ollama_host == "http://192.168.1.9:11434"
+    assert cfg.ollama_model == "qwen-test"
+    assert cfg.ollama_vision_model == "vl-test"
+    assert cfg.ollama_timeout == 12.0
+    assert cfg.ollama_retries == 2
+    assert cfg.stable_seconds == 0.3
+    assert cfg.auto_confirm is True
+
+
+def test_check_db_backup_prune_and_range(tmp_path, capsys):
+    import check_db
+
+    db_path = tmp_path / "app.db"
+    db = PrintLogDB(db_path)
+    intent = PrintIntent(need_print=True, copies=1, color="mono", sides="single")
+    db.log(tmp_path / "old.pdf", intent=intent, source="filename", status="success")
+    db.close()
+    orders = OrderDB(db_path)
+    old_no = orders.create_order(
+        file_name="old.pdf", file_path="C:/old.pdf", requirement="",
+        intent=intent, quote=calc_quote(1, 1, "mono", "single"),
+    )
+    orders.set_status(old_no, ORDER_PICKED)
+    keep_no = orders.create_order(
+        file_name="keep.pdf", file_path="C:/keep.pdf", requirement="",
+        intent=intent, quote=calc_quote(1, 1, "mono", "single"),
+    )
+    orders.set_status(keep_no, ORDER_PRINTED)
+    orders.close()
+
+    conn = sqlite3.connect(db_path)
+    conn.row_factory = sqlite3.Row
+    conn.execute("UPDATE print_logs SET created_at = '2020-01-01T10:00:00+08:00'")
+    conn.execute("UPDATE orders SET created_at = '2020-01-01T10:00:00+08:00' WHERE order_no = ?", (old_no,))
+    conn.commit()
+
+    assert check_db.prune_logs(conn, 30) == 1
+    assert check_db.prune_orders(conn, 30) == 1
+    remaining = [row[0] for row in conn.execute("SELECT order_no FROM orders")]
+    assert remaining == [keep_no]
+
+    from datetime import datetime
+    today = datetime.now().strftime("%Y-%m-%d")
+    check_db.print_range(conn, today, today)
+    out = capsys.readouterr().out
+    assert "区间报表" in out and "1 单" in out
+
+    backup = check_db.backup_database(conn, tmp_path / "backups" / "snap.db")
+    conn.close()
+    assert backup.exists()
+    snap = sqlite3.connect(backup)
+    assert snap.execute("SELECT order_no FROM orders").fetchone()[0] == keep_no
+    snap.close()

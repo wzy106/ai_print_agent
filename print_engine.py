@@ -28,6 +28,23 @@ def _disable_macros(app) -> None:
         pass
 
 
+def query_printer_jobs(printer_name: str) -> int | None:
+    """【作业队列观测】返回指定打印机当前队列中的作业数；查询失败返回 None。
+
+    仅作为 SumatraPDF 提交成功后的补充观测（日志记录），避免把查询时序差异
+    误判为打印失败。真正“已出纸”仍以打印机队列清空与硬件状态为准。
+    """
+    try:
+        handle = win32print.OpenPrinter(printer_name)
+        try:
+            jobs = win32print.EnumJobs(handle, 0, 99, 1)
+            return len(jobs)
+        finally:
+            win32print.ClosePrinter(handle)
+    except Exception:
+        return None
+
+
 def _find_text_font(size: int = 28):
     """寻找可用的中文 TrueType 字体（Windows 常见字体优先）。"""
     windir = os.environ.get("WINDIR", r"C:\Windows")
@@ -153,8 +170,11 @@ class PrintEngine:
         """判断打印机名是否命中虚拟打印机黑名单。"""
         return any(keyword.lower() in printer_name.lower() for keyword in self.virtual_printer_keywords)
 
-    def _probe_physical_printer(self) -> str | None:
-        """【探测实体打印机】优先用户指定打印机 → 系统默认打印机 → 枚举本地+网络打印机过滤虚拟打印机。"""
+    def _probe_physical_printer(self, printer_override: str | None = None) -> str | None:
+        """【探测实体打印机】优先本次指定打印机 → 用户设置打印机 → 系统默认 → 枚举本地+网络打印机。"""
+        if printer_override and not self._is_virtual_printer(printer_override):
+            log.info(f"[Engine] 使用本次指定的打印机: {printer_override}")
+            return printer_override
         if self.preferred_printer and not self._is_virtual_printer(self.preferred_printer):
             log.info(f"[Engine] 使用设置指定的打印机: {self.preferred_printer}")
             return self.preferred_printer
@@ -364,14 +384,18 @@ class PrintEngine:
             log.info(f"[Mode A] ✅ 无实体打印机，已降级保存至桌面: {desktop_pdf}")
         return desktop_pdf
 
-    def execute(self, file_path: str, intent=None, prepared_pdf: str | None = None) -> ProcessResult:
+    def execute(
+        self, file_path: str, intent=None, prepared_pdf: str | None = None,
+        printer: str | None = None,
+    ) -> ProcessResult:
         """【核心主入口】加互斥锁，串行化 Office COM 转换与真实打印。
 
         :param prepared_pdf: prepare_pdf() 预转换得到的临时 PDF 路径；传入时跳过重复转换并直接复用，
                              执行结束后由引擎负责清理该临时文件。
+        :param printer: 本次任务的指定打印机（优先于设置指定与系统默认；None 表示自动）。
         """
         with self._lock:
-            return self._execute_unlocked(file_path, intent, prepared_pdf)
+            return self._execute_unlocked(file_path, intent, prepared_pdf, printer=printer)
 
     def prepare_pdf(self, file_path: str) -> str:
         """【预转换】把文件统一转为临时 PDF 并返回路径，供报价/预览/打印复用。"""
@@ -383,7 +407,10 @@ class PrintEngine:
         finally:
             pythoncom.CoUninitialize()
 
-    def _execute_unlocked(self, file_path: str, intent=None, prepared_pdf: str | None = None) -> ProcessResult:
+    def _execute_unlocked(
+        self, file_path: str, intent=None, prepared_pdf: str | None = None,
+        printer: str | None = None,
+    ) -> ProcessResult:
         """
         【核心执行体】由 execute 在持锁状态下调用。
         :param file_path: 待打印/处理的文件路径
@@ -403,8 +430,8 @@ class PrintEngine:
             if temp_pdf is None:
                 temp_pdf = self._normalize(file_path)
 
-            # 2. 探测实体机
-            physical_printer = self._probe_physical_printer()
+            # 2. 探测实体机（本次指定 > 设置指定 > 系统默认 > 枚举）
+            physical_printer = self._probe_physical_printer(printer) if printer else self._probe_physical_printer()
 
             # 3. 策略分轨：如果没有实体机，或者没装 SumatraPDF，直接走模式 A (降级存桌面)
             if not physical_printer or not self.sumatra_path:
@@ -469,6 +496,9 @@ class PrintEngine:
                             raise RuntimeError(f"错误码 {result.returncode}: {result.stderr}")
                         
                         # 如果成功了
+                        job_count = query_printer_jobs(physical_printer)
+                        if job_count is not None:
+                            log.info(f"[Mode B] 打印机队列当前作业数: {job_count}")
                         if i == 0:
                             log.info(f"[Mode B] ✅ 按原需求成功出纸！")
                             return ProcessResult(status="success", mode="B", message="已发送至打印机出纸")

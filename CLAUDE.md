@@ -11,19 +11,24 @@ python main.py watch --dir "C:\打印接收"        # 后台目录监控
 python main.py stats --stats                    # 日志/订单统计 + 收款汇总
 python main.py stats --orders --order-status printed
 python main.py stats --daily                    # 当日对账日报
-python -m pytest test_watch_print.py test_print_engine.py test_orders_quote.py -q   # 42 用例
+python main.py stats --range 2026-12-01 2026-12-15  # 区间报表
+python main.py stats --backup                   # 备份到 backups/
+python main.py stats --prune-logs 30            # 清理旧日志
+python main.py stats --prune-orders 90          # 清理旧已取件/已取消订单
+python -m pytest test_watch_print.py test_print_engine.py test_orders_quote.py test_gui.py -q   # 56 用例
 ```
 
 ## 模块速查
 
-- `settings.py`：配置中心。`Config`/`default_config()`、项目路径、Ollama 模型、`PRICE_PER_SHEET` 默认报价表 + `PRICE_KEYS`/`load_price_table()`（settings.json 自定义价格）、格式白名单（IMAGE/TEXT/OFFICE/SUPPORTED_SUFFIXES）、`settings.json` 读写。
-- `pipeline.py`：共享管线 `process_file()`：文字需求/意图解析 → `prepare_pdf` 预转 → 报价/缩略图 → 创建或复用失败订单 → 确认回调（可改份数/颜色/单双面并重算回写订单）→ 打印 → 更新订单与 print_logs。模型 `ProcessResult(status,message,mode,output_path,intent,source,order_no,quote,retryable,defer)`、`ConfirmDecision(confirmed,customer,copies,color,sides)`。Ollama 不可用返回 `defer=True`。
-- `print_engine.py`：打印引擎。`_normalize` 统一转 PDF（图片/文本/Office COM 禁宏/PDF）；双轨制：模式 A 存桌面返回 `saved`，模式 B SumatraPDF 静默打印返回 `success`，阶梯降级与兜底 `fallback`；线程锁 + 跨进程命名互斥量；`prepare_pdf()` / `execute(..., prepared_pdf=...)`。
-- `watch_print.py`：后台监控。`FileTracker`（指纹去重/防抖/指数退避/死信熔断/`defer_retry()` 不消耗失败计数）、`PrintLogDB`（print_logs 表，旧库自动迁移）、意图解析（文件名正则 + Ollama 文本/视觉 + 剪贴板需求兜底，不可用抛 `OllamaUnavailableError`）、`WatchService`（不可重试失败直接 dead；defer 短冷却延后重试）。
+- `settings.py`：配置中心。`Config`/`default_config()`（叠加 settings.json：目录/打印机/价格/Ollama 地址模型超时重试/稳定等待/auto_confirm）、`PRICE_PER_SHEET` + `PRICE_KEYS`/`load_price_table()`、格式白名单、source 常量（含 `screenshot_vision`/`reprint`）。
+- `pipeline.py`：共享管线 `process_file()`：截图/文字需求/意图解析 → `prepare_pdf` 预转 → 报价/缩略图 → 创建或复用失败订单 → 确认回调（可改份数/颜色/单双面/本次打印机并重算回写订单）→ 打印 → 更新订单与 print_logs；另含 `reprint_order()` 按订单保存参数重打。模型 `ProcessResult(...,retryable,defer)`、`ConfirmDecision(confirmed,customer,copies,color,sides,printer)`。Ollama 不可用返回 `defer=True`。
+- `print_engine.py`：打印引擎。`_normalize` 统一转 PDF（图片/文本/Office COM 禁宏/PDF）；选机优先级：本次指定 > 设置指定 > 默认 > 枚举；双轨制：模式 A 存桌面 `saved`，模式 B SumatraPDF 静默打印 `success` 并 `query_printer_jobs()` 记录队列作业数，阶梯降级与兜底 `fallback`；线程锁 + 跨进程命名互斥量；`prepare_pdf()` / `execute(..., prepared_pdf=..., printer=...)`。
+- `watch_print.py`：后台监控。`FileTracker`（指纹去重/防抖/指数退避/死信熔断/`defer_retry()` 指数 5→60s 延后不消耗失败计数）、`PrintLogDB`、意图解析（文件名正则 + Ollama 文本/视觉 + 剪贴板文字/截图需求，不可用抛 `OllamaUnavailableError`）、`WatchService`（不可重试失败直接 dead；defer 延后重试）；CLI 未显式传参时读取 settings.json。
 - `quote.py`：页数（pypdf）、报价计算（双面 ceil(pages/2)，支持自定义 `prices`）、首页缩略图（pypdfium2/Pillow）。
-- `orders.py`：`OrderDB`（orders 表）。订单号 `YYYYMMDD-001`；状态 `pending_confirm / printed / picked / cancelled / failed`；`paid/paid_at` 收款字段（自动迁移）；`update_quote` / `set_paid` / `search_orders` / `summarize` / `export_orders_csv`；`find_failed_order` / `reopen_order` 用于重试幂等。
-- `floating_window.py`：PyQt5 GUI。`ParseWorker(QThread)`、多文件拖入队列、确认框排队、`ConfirmPrintDialog`（可编辑份数/颜色/单双面实时重算）、`OrdersDialog`（搜索/标记取件/收款/导出 CSV）、设置面板（目录/打印机/价格表）、Ollama 健康检查、单实例互斥量、托盘图标 `assets/app.ico`、`main()`。
-- `check_db.py`：日志/订单 CLI（`--stats` 收款汇总、`--daily [日期]` 对账日报、`--status` 含 `cancelled`）；`main.py`：统一入口（gui/watch/stats）；`tools/`：图标与快捷方式脚本。
+- `orders.py`：`OrderDB`（orders 表）。订单号 `YYYYMMDD-001`；状态 `pending_confirm / printed / picked / cancelled / failed`；`paid/paid_at` 收款字段（自动迁移）；`update_quote` / `update_total_price` / `set_paid` / `search_orders` / `summarize` / `export_orders_csv`；`find_failed_order` / `reopen_order` 重试幂等。
+- `floating_window.py`：PyQt5 GUI。`ParseWorker`/`ReprintWorker`、多文件队列、剪贴板文字与截图监听、确认框排队、`ConfirmPrintDialog`（改份数/颜色/单双面/本次打印机并实时重算）、`OrdersDialog`（搜索/取件/收款/改价/取消/重打/导出 CSV）、设置面板（目录/打印机/价格/Ollama/稳定等待/自动确认）、Ollama 健康检查、单实例、托盘图标 `assets/app.ico`、`main()`。
+- `check_db.py`：日志/订单 CLI（`--stats` 收款汇总、`--daily [日期]`、`--range START END`、`--backup`、`--prune-logs DAYS`、`--prune-orders DAYS`、`--status` 含 `cancelled`）；`main.py`：统一入口（gui/watch/stats）；`tools/`：图标与快捷方式脚本。
+- `test_gui.py`：离屏 GUI 自动化测试（`QT_QPA_PLATFORM=offscreen`），覆盖确认框、设置面板、订单台账。
 - 数据：`print_logs.db`（print_logs + orders）；GUI 日志 `logs/app.log`；用户设置 `settings.json`（不入库）。
 
 ## 约定与易错点
@@ -37,4 +42,5 @@ python -m pytest test_watch_print.py test_print_engine.py test_orders_quote.py -
 
 ## 已知待办（尚未实现）
 
-收款方式/实收找零按渠道对账；订单改价/重打；剪贴板截图识别；GUI 自动化测试（pytest-qt）；`build.bat` 实机验证。
+微信收件目录自动探测一键接入；按文件类型/份数的自动打印机路由；出纸确认异步轮询；CSV 订单导入；`floating_window.py` 拆分重构；目标机 exe 运行时实机验证（本机 PyInstaller 打包已成功）。
+明确不做（店方要求）：收款渠道/找零、小票/叫号。

@@ -59,6 +59,7 @@ class ConfirmDecision:
     copies: int | None = None
     color: str | None = None
     sides: str | None = None
+    printer: str | None = None  # 确认框现场指定打印机（None/空串表示自动）
 
 
 def _elapsed_ms(start: float) -> int:
@@ -94,6 +95,7 @@ def process_file(
     cancel_check: Callable[[], bool] | None = None,
     confirm_callback: Callable[[Quote, str], ConfirmDecision] | None = None,
     orders_db: Any = None,
+    requirement_image: str | None = None,
 ) -> ProcessResult:
     """统一处理入口。
 
@@ -106,20 +108,34 @@ def process_file(
     :param confirm_callback: 可选确认回调 (quote, order_no) -> ConfirmDecision；
                              为 None 时自动确认直接打印（后台监控模式）
     :param orders_db: 可选 OrderDB 实例；为 None 时内部创建并负责关闭
+    :param requirement_image: 剪贴板需求截图路径（优先级最高，由视觉模型解析）
     """
     # 延迟导入，避免 watch_print ↔ pipeline 的循环导入
-    from settings import SOURCE_CLIPBOARD_OLLAMA, SOURCE_CLIPBOARD_TEXT
+    from settings import SOURCE_CLIPBOARD_OLLAMA, SOURCE_CLIPBOARD_TEXT, SOURCE_SCREENSHOT_VISION
     from watch_print import (
-        OllamaUnavailableError, analyze_print_intent, analyze_requirement_intent, parse_filename_intent,
+        OllamaUnavailableError, analyze_print_intent, analyze_requirement_intent,
+        analyze_screenshot_requirement, parse_filename_intent,
     )
 
     start = time.monotonic()
     intent = None
     source = ""
+    printer_override: str | None = None
 
     try:
+        # 【优先级 0】剪贴板需求截图：交给视觉模型读取聊天截图里的打印要求
+        if requirement_image:
+            intent = analyze_screenshot_requirement(requirement_image, config)
+            source = SOURCE_SCREENSHOT_VISION
+            if intent is None:
+                db.log(
+                    path, intent=None, source=source, status="failed",
+                    error="截图未能解析出打印参数", duration_ms=_elapsed_ms(start),
+                )
+                return ProcessResult(status="failed", message="截图未能解析出打印参数", source=source)
+
         # 【优先级 1】文字需求：先正则解析（零延迟）；不明确时用文本大模型结合文件名联合解析
-        if requirement_text:
+        elif requirement_text:
             fake_filename = f"req_{requirement_text}.txt"
             intent = parse_filename_intent(fake_filename)
             if intent is not None:
@@ -207,10 +223,12 @@ def process_file(
                 if customer:
                     orders_db.update_customer(order_no, customer)
                 if confirmed:
-                    # 确认框可修改份数/颜色/单双面：重新计价、回写订单并下发给打印引擎
+                    # 确认框可修改份数/颜色/单双面与指定打印机：重新计价、回写订单并下发给打印引擎
                     new_copies = _resolve_copies(decision.copies, quote.copies)
                     new_color = decision.color if decision.color in ("mono", "color") else quote.color
                     new_sides = decision.sides if decision.sides in ("single", "double") else quote.sides
+                    if isinstance(decision.printer, str) and decision.printer.strip():
+                        printer_override = decision.printer.strip()
                     if (new_copies, new_color, new_sides) != (quote.copies, quote.color, quote.sides):
                         intent = replace(intent, copies=new_copies, color=new_color, sides=new_sides)
                         new_quote = calc_quote(
@@ -232,7 +250,10 @@ def process_file(
                 )
 
             # 【执行打印】把 intent 下发给底层引擎（复用预转换 PDF）
-            engine_result = engine.execute(str(path), intent, prepared_pdf=prepared_pdf)
+            execute_kwargs: dict[str, Any] = {}
+            if printer_override:
+                execute_kwargs["printer"] = printer_override
+            engine_result = engine.execute(str(path), intent, prepared_pdf=prepared_pdf, **execute_kwargs)
             duration_ms = _elapsed_ms(start)
             error = engine_result.message if engine_result.status in ("failed", "fallback") else None
             order_status = ORDER_FAILED if engine_result.status == "failed" else ORDER_PRINTED
@@ -282,3 +303,89 @@ def process_file(
         except Exception:
             log.exception("写入失败日志异常：%s", path.name)
         return ProcessResult(status="failed", message=str(exc), intent=intent, source=source)
+
+
+def reprint_order(
+    order_no: str,
+    config: Any,
+    engine: Any,
+    db: Any,
+    orders_db: Any = None,
+) -> ProcessResult:
+    """按订单台账里保存的文件、份数/颜色/单双面重新打印一次（复用同一订单号并记日志）。"""
+    from settings import SOURCE_REPRINT
+    from watch_print import PrintIntent
+
+    start = time.monotonic()
+    owns_orders = False
+    prepared_pdf = None
+    try:
+        if orders_db is None:
+            orders_db = OrderDB(config.db_path)
+            owns_orders = True
+        order = orders_db.get_order(order_no)
+        if order is None:
+            return ProcessResult(status="failed", message=f"订单不存在：{order_no}", source=SOURCE_REPRINT)
+        path = Path(order["file_path"])
+        if not path.is_file():
+            return ProcessResult(
+                status="failed", message=f"原文件已不存在，无法重打：{path.name}",
+                order_no=order_no, source=SOURCE_REPRINT, retryable=False,
+            )
+        intent = PrintIntent(
+            need_print=True,
+            copies=max(1, int(order["copies"] or 1)),
+            color=order["color"] if order["color"] in ("mono", "color") else "mono",
+            sides=order["sides"] if order["sides"] in ("single", "double") else "single",
+        )
+        quote = Quote(
+            pages=max(1, int(order["pages"] or 1)),
+            copies=intent.copies, color=intent.color, sides=intent.sides,
+            sheets=int(order["sheets"] or 0),
+            unit_price=float(order["unit_price"] or 0),
+            total_price=float(order["total_price"] or 0),
+        )
+        try:
+            prepared_pdf = engine.prepare_pdf(str(path))
+        except Exception as exc:
+            message = str(exc)
+            orders_db.set_status(order_no, ORDER_FAILED)
+            db.log(
+                path, intent=intent, source=SOURCE_REPRINT, status="failed",
+                error=message, duration_ms=_elapsed_ms(start), order_no=order_no,
+            )
+            return ProcessResult(
+                status="failed", message=message, intent=intent, source=SOURCE_REPRINT,
+                order_no=order_no, quote=quote,
+                retryable=not isinstance(exc, ValueError) and not _is_permanent_error(message),
+            )
+
+        engine_result = engine.execute(str(path), intent, prepared_pdf=prepared_pdf)
+        duration_ms = _elapsed_ms(start)
+        error = engine_result.message if engine_result.status in ("failed", "fallback") else None
+        order_status = ORDER_FAILED if engine_result.status == "failed" else ORDER_PRINTED
+        orders_db.set_status(order_no, order_status)
+        db.log(
+            path, intent=intent, source=SOURCE_REPRINT, status=engine_result.status, error=error,
+            mode=engine_result.mode, output_path=engine_result.output_path,
+            duration_ms=duration_ms, order_no=order_no,
+        )
+        return ProcessResult(
+            status=engine_result.status, message=engine_result.message,
+            mode=engine_result.mode, output_path=engine_result.output_path,
+            intent=intent, source=SOURCE_REPRINT, order_no=order_no, quote=quote,
+        )
+    except Exception as exc:
+        log.exception("重打订单异常：%s", order_no)
+        try:
+            db.log(
+                Path("unknown"), intent=None, source=SOURCE_REPRINT, status="failed",
+                error=str(exc), duration_ms=_elapsed_ms(start), order_no=order_no,
+            )
+        except Exception:
+            log.exception("写入重打失败日志异常：%s", order_no)
+        return ProcessResult(status="failed", message=str(exc), source=SOURCE_REPRINT, order_no=order_no)
+    finally:
+        _cleanup(prepared_pdf)
+        if owns_orders and orders_db is not None:
+            orders_db.close()

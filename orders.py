@@ -140,6 +140,24 @@ class OrderDB:
             except sqlite3.Error:
                 log.exception("更新订单报价失败：%s", order_no)
 
+    def update_total_price(self, order_no: str, total_price: float) -> None:
+        """手动改价：更新订单总价（用于优惠/抹零等场景）。"""
+        if isinstance(total_price, bool):
+            raise ValueError("订单金额必须是非负数字")
+        price = round(float(total_price), 2)
+        if price < 0:
+            raise ValueError("订单金额必须是非负数字")
+        now = datetime.now().astimezone().isoformat()
+        with self._lock:
+            try:
+                self._conn.execute(
+                    "UPDATE orders SET total_price = ?, updated_at = ? WHERE order_no = ?",
+                    (price, now, order_no),
+                )
+                self._conn.commit()
+            except sqlite3.Error:
+                log.exception("更新订单金额失败：%s", order_no)
+
     def set_paid(self, order_no: str, paid: bool = True) -> None:
         """标记订单已收款/未收款（记录收款时间，用于日报对账）。"""
         now = datetime.now().astimezone().isoformat()

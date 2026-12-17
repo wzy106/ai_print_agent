@@ -36,7 +36,7 @@ from settings import (
     Config, DEFAULT_DB_PATH, DEFAULT_OLLAMA_HOST, DEFAULT_OLLAMA_MODEL,
     DEFAULT_VISION_MODEL, DEFAULT_WATCH_DIR, IMAGE_SUFFIXES, TEXT_SUFFIXES,
     SOURCE_FILENAME, SOURCE_OLLAMA_TEXT, SOURCE_OLLAMA_VISION,
-    load_price_table, load_user_settings,
+    default_config, load_price_table, load_user_settings,
 )
 
 # ==========================================
@@ -59,7 +59,8 @@ ALLOWED_SIDES = {"single", "double"}
 MAX_COPIES = 100
 OLLAMA_RETRY_CAP = 60.0
 MAX_FAIL_RETRIES = 10  # 最大重试次数，超过则熔断（死信）
-OLLAMA_DEFER_DELAY = 5.0  # Ollama 不可用时文件延后重试的间隔（不消耗重试计数）
+OLLAMA_DEFER_DELAY = 5.0  # Ollama 不可用时文件延后重试的初始间隔（不消耗重试计数）
+OLLAMA_DEFER_CAP = 60.0   # 延后重试的最大间隔
 
 
 class OllamaUnavailableError(RuntimeError):
@@ -157,6 +158,7 @@ class FileTracker:
         self._processed: dict[str, tuple[FileFingerprint, float]] = {}
         self._retry_after: dict[str, float] = {}
         self._fail_counts: dict[str, int] = {}
+        self._defer_counts: dict[str, int] = {}
 
     def seed_processed(self, key: str, fingerprint: FileFingerprint) -> None:
         """【初始化标记】启动时调用，将已存在的文件标记为已处理。"""
@@ -181,6 +183,7 @@ class FileTracker:
             self._pending.pop(key, None)
             self._retry_after.pop(key, None)
             self._fail_counts.pop(key, None)
+            self._defer_counts.pop(key, None)
             self._processed[key] = (fingerprint, time.time())
             self._evict_locked()
 
@@ -191,6 +194,7 @@ class FileTracker:
         """
         with self._lock:
             self._pending.pop(key, None)
+            self._defer_counts.pop(key, None)
             fails = self._fail_counts.get(key, 0) + 1
             self._fail_counts[key] = fails
             
@@ -213,12 +217,21 @@ class FileTracker:
         with self._lock:
             self._pending.pop(key, None)
 
-    def defer_retry(self, key: str, delay: float = OLLAMA_DEFER_DELAY) -> float:
-        """【延后重试】环境依赖暂不可用时释放文件并设置短冷却，不增加失败计数。"""
+    def defer_retry(self, key: str, delay: float | None = None) -> float:
+        """【延后重试】环境依赖暂不可用时释放文件并设置短冷却，不增加失败计数。
+
+        delay 为 None 时按连续延后次数指数退避（5s → 10s → 20s → 40s → 60s 封顶）。
+        """
         with self._lock:
             self._pending.pop(key, None)
-            self._retry_after[key] = time.time() + max(0.1, delay)
-            return max(0.1, delay)
+            if delay is None:
+                count = self._defer_counts.get(key, 0)
+                actual = min(OLLAMA_DEFER_DELAY * (2 ** count), OLLAMA_DEFER_CAP)
+                self._defer_counts[key] = count + 1
+            else:
+                actual = max(0.1, delay)
+            self._retry_after[key] = time.time() + actual
+            return actual
 
     def fail_count(self, key: str) -> int:
         """查询某文件当前累计的失败次数（用于测试与可观测）。"""
@@ -618,6 +631,68 @@ def analyze_requirement_intent(requirement_text: str, filename: str, config: Con
     return None
 
 
+def build_screenshot_prompt() -> str:
+    """【截图需求提示词】让视觉模型读取微信聊天截图中的打印要求。"""
+    return (
+        "你是打印店的意图识别助手。店长复制了一张微信聊天截图，里面可能有顾客的打印需求文字。\n"
+        "请仔细阅读截图中的文字，提取打印需求，只输出一个 JSON 对象，不要输出解释或 Markdown。\n"
+        'JSON 格式：{"need_print": true, "copies": 2, "color": "color", "sides": "double"}\n'
+        "字段说明：\n"
+        "- need_print: 截图中需要打印文件为 true；明确表示不打印为 false。\n"
+        "- copies: 1 到 100 的整数，未说明默认 1。\n"
+        "- color: \"color\" 或 \"mono\"，未说明默认 \"mono\"。\n"
+        "- sides: \"single\" 或 \"double\"，未说明默认 \"single\"。\n"
+        "规则：截图中明确写出的参数必须照做；没有文字需求时按默认值 true/1/mono/single。\n"
+    )
+
+
+def analyze_screenshot_requirement(image_path: str | Path, config: Config) -> PrintIntent | None:
+    """【剪贴板截图需求解析】把截图交给视觉模型提取打印参数；服务不可用时抛 OllamaUnavailableError。"""
+    path = Path(image_path)
+    try:
+        size = path.stat().st_size
+    except OSError as exc:
+        raise ValueError(f"读取截图失败：{path.name}") from exc
+    if size > MAX_IMAGE_BYTES:
+        raise ValueError(f"截图过大（超过 {MAX_IMAGE_BYTES // (1024 * 1024)}MB），无法识别")
+    try:
+        raw = path.read_bytes()
+    except OSError as exc:
+        raise ValueError(f"读取截图失败：{path.name}") from exc
+
+    payload = {
+        "model": config.ollama_vision_model,
+        "prompt": build_screenshot_prompt(),
+        "images": [base64.b64encode(raw).decode("ascii")],
+        "stream": False, "format": "json", "options": {"temperature": 0},
+    }
+    last_error: Exception | None = None
+    for attempt in range(1, max(1, config.ollama_retries) + 1):
+        try:
+            body = _ollama_request(
+                config.ollama_host, "POST", "/api/generate", payload, config.ollama_timeout,
+            )
+            data = extract_json_object(str(body.get("response", "")).strip())
+            if data is None:
+                raise ValueError("模型未返回合法 JSON")
+            intent = validate_intent(data)
+            return PrintIntent(
+                need_print=intent.need_print, copies=intent.copies,
+                color=intent.color, sides=intent.sides, inferred=True,
+            )
+        except Exception as exc:
+            last_error = exc
+            log.warning("截图需求解析失败（%s/%s）：%s", attempt, config.ollama_retries, exc)
+            if isinstance(exc, OllamaUnavailableError):
+                break
+            if attempt < config.ollama_retries:
+                time.sleep(min(2.0 * attempt, 8.0))
+    if isinstance(last_error, OllamaUnavailableError):
+        raise last_error
+    log.error("截图需求多次解析失败：%s", last_error)
+    return None
+
+
 # ==========================================
 # 文件系统监控与处理服务
 # ==========================================
@@ -775,8 +850,8 @@ class WatchService:
 
         if result.status == "failed":
             if getattr(result, "defer", False):
-                # Ollama 等外部服务暂不可用：延后重试但绝不消耗失败计数，避免误熔断正常文件
-                delay = self.tracker.defer_retry(key, OLLAMA_DEFER_DELAY)
+                # Ollama 等外部服务暂不可用：指数退避延后重试但绝不消耗失败计数，避免误熔断正常文件
+                delay = self.tracker.defer_retry(key)
                 log.warning("依赖服务不可用，%.1f 秒后重试（不消耗重试计数）：%s | %s", delay, path.name, result.message)
                 return
             if not result.retryable:
@@ -852,18 +927,18 @@ class WatchService:
 # 命令行参数与主函数入口
 # ==========================================
 def parse_args() -> argparse.Namespace:
-    """【参数解析】接收并解析命令行传入的参数。"""
+    """【参数解析】接收并解析命令行传入的参数；未指定项回退 settings.json 或默认值。"""
     parser = argparse.ArgumentParser(description="监控打印接收目录并自动打印")
-    parser.add_argument("--dir", default=str(DEFAULT_WATCH_DIR), help=r"监控目录")
+    parser.add_argument("--dir", default=None, help=f"监控目录（默认取设置/ {DEFAULT_WATCH_DIR}）")
     parser.add_argument("--include-existing", action="store_true", help="启动时对已有文件也执行打印")
-    parser.add_argument("--model", default=DEFAULT_OLLAMA_MODEL, help="Ollama 文本模型名")
-    parser.add_argument("--vision-model", default=DEFAULT_VISION_MODEL, help="Ollama 视觉模型名")
-    parser.add_argument("--host", default=DEFAULT_OLLAMA_HOST, help="Ollama 地址")
-    parser.add_argument("--db-path", default=str(DEFAULT_DB_PATH), help="SQLite 日志路径")
+    parser.add_argument("--model", default=None, help="Ollama 文本模型名")
+    parser.add_argument("--vision-model", default=None, help="Ollama 视觉模型名")
+    parser.add_argument("--host", default=None, help="Ollama 地址")
+    parser.add_argument("--db-path", default=None, help="SQLite 日志路径")
     parser.add_argument("--workers", type=int, default=2, help="并发线程数")
-    parser.add_argument("--retries", type=int, default=3, help="模型调用重试次数")
-    parser.add_argument("--ollama-timeout", type=float, default=60.0, help="请求超时")
-    parser.add_argument("--stable-seconds", type=float, default=0.8, help="文件稳定时间")
+    parser.add_argument("--retries", type=int, default=None, help="模型调用重试次数")
+    parser.add_argument("--ollama-timeout", type=float, default=None, help="请求超时")
+    parser.add_argument("--stable-seconds", type=float, default=None, help="文件稳定时间")
     parser.add_argument("--stable-timeout", type=float, default=60.0, help="等待稳定超时")
     parser.add_argument("--processed-ttl", type=float, default=86400.0, help="已处理记录TLL")
     parser.add_argument("--log-level", default="INFO", help="日志级别")
@@ -872,16 +947,25 @@ def parse_args() -> argparse.Namespace:
 
 
 def build_config(args: argparse.Namespace) -> Config:
-    """【构建配置】将命令行参数转换为只读的 Config 对象。"""
-    printer_name = args.printer or load_user_settings().get("printer_name") or None
+    """【构建配置】命令行显式参数 > 用户设置（settings.json）> 默认值。"""
+    base = default_config()
+    watch_dir = Path(args.dir) if args.dir else base.watch_dir
+    ollama_host = str(args.host if args.host is not None else base.ollama_host).rstrip("/")
+    ollama_model = args.model or base.ollama_model
+    vision_model = args.vision_model or base.ollama_vision_model
+    timeout = args.ollama_timeout if args.ollama_timeout is not None else base.ollama_timeout
+    retries = args.retries if args.retries is not None else base.ollama_retries
+    stable_seconds = args.stable_seconds if args.stable_seconds is not None else base.stable_seconds
+    db_path = Path(args.db_path) if args.db_path else base.db_path
+    printer_name = args.printer or base.printer_name or None
     return Config(
-        watch_dir=Path(args.dir), ollama_host=str(args.host).rstrip("/"),
-        ollama_model=args.model, ollama_vision_model=args.vision_model,
-        ollama_timeout=max(1.0, args.ollama_timeout), ollama_retries=max(1, args.retries),
-        stable_seconds=max(0.2, args.stable_seconds), stable_timeout=max(1.0, args.stable_timeout),
+        watch_dir=watch_dir, ollama_host=ollama_host,
+        ollama_model=ollama_model, ollama_vision_model=vision_model,
+        ollama_timeout=max(1.0, timeout), ollama_retries=max(1, retries),
+        stable_seconds=max(0.2, stable_seconds), stable_timeout=max(1.0, args.stable_timeout),
         poll_interval=1.0, workers=max(1, args.workers), include_existing=args.include_existing,
         processed_ttl=max(60.0, args.processed_ttl), processed_max=20000,
-        log_level=args.log_level, db_path=Path(args.db_path),
+        log_level=args.log_level, db_path=db_path,
         printer_name=printer_name, prices=load_price_table(),
     )
 
