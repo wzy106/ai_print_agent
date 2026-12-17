@@ -12,7 +12,7 @@
 
 | 文件 | 角色 | 详细作用 |
 | --- | --- | --- |
-| `settings.py` | **配置中心**（数据模型 + 默认参数 + 本地设置 + 格式白名单 + 自定义报价表 + 扩展设置） | 锚定项目根目录（`PROJECT_DIR`）；集中定义 `Config` 数据类、`default_config()`（叠加 `settings.json`：监控目录、打印机、价格表、Ollama 地址/模型/超时/重试、文件稳定等待、自动确认开关）、`PRICE_PER_SHEET` 默认报价表与 `PRICE_KEYS`、`parse_price_table()` / `load_price_table()`、`IMAGE_SUFFIXES / TEXT_SUFFIXES / OFFICE_SUFFIXES / SUPPORTED_SUFFIXES` 统一格式白名单、来源常量（含 `screenshot_vision / reprint`）；提供 `load_user_settings()` / `save_user_settings()` 读写 `settings.json`。GUI 与 CLI 共用同一份配置，默认值只维护一处。 |
+| `settings.py` | **配置中心**（数据模型 + 默认参数 + 本地设置 + 格式白名单 + 自定义报价表 + 扩展设置） | 锚定数据目录（源码运行=项目根，PyInstaller 打包后=`AIPrintShop.exe` 同级目录；只读资源目录 `BUNDLE_DIR` 指向解包目录 `_internal`、`ASSETS_DIR` 用于图标）；集中定义 `Config` 数据类、`default_config()`（叠加 `settings.json`：监控目录、打印机、价格表、Ollama 地址/模型/超时/重试、文件稳定等待、自动确认开关）、`PRICE_PER_SHEET` 默认报价表与 `PRICE_KEYS`、`parse_price_table()` / `load_price_table()`、`IMAGE_SUFFIXES / TEXT_SUFFIXES / OFFICE_SUFFIXES / SUPPORTED_SUFFIXES` 统一格式白名单、来源常量（含 `screenshot_vision / reprint`）；提供 `load_user_settings()` / `save_user_settings()` 读写 `settings.json`。GUI 与 CLI 共用同一份配置，默认值只维护一处。 |
 | `pipeline.py` | **共享处理管线**（业务闭环） | 定义统一结果模型 `ProcessResult`（含 `order_no / quote / retryable / defer`）与 `ConfirmDecision`（含 `copies / color / sides / printer` 可选修改），核心函数 `process_file()` 完成“**剪贴板截图需求（视觉模型）** / 文字需求优先（正则 → 文本大模型联合文件名兜底）→ 意图解析 → 预转 PDF → 页数统计/报价/缩略图 → 创建或复用失败订单 → 确认回调（GUI 弹窗 / 后台自动确认 / 自动确认开关）→ **按确认框修改的参数重新计价、回写订单并下发引擎与本次打印机** → 打印 → 更新订单状态并写日志”；新增 `reprint_order()` 按订单台账保存的文件与参数重打（复用原订单号并记日志）；对永久性错误标记 `retryable=False`；对 Ollama 不可用返回 `defer=True`。GUI 与后台监控共用。 |
 | `quote.py` | **报价与预览** | `count_pdf_pages()` 用 pypdf 统计页数；`calc_quote()` / `price_per_sheet()` 按 `pages/copies/color/sides` 与可选自定义价格表计算每份用纸张数、单价与总价（双面 `ceil(pages/2)` 张）；`make_thumbnail()` 为图片（Pillow，后缀白名单来自 settings）或 PDF/Office/文本转出的 PDF（pypdfium2 渲染第一页）生成首页缩略图；`build_quote()` 组合为 `Quote` 对象（支持传入 `prices`）。 |
 | `orders.py` | **订单台账** | `OrderDB` 在同一个 `print_logs.db` 中维护 `orders` 表：订单号（当日流水 `YYYYMMDD-001`）、客户昵称/备注、文件名/路径、需求原文、页数、份数、颜色、单双面、用纸张数、单价、总价、状态（`pending_confirm / printed / picked / cancelled / failed`）、**收款状态 `paid / paid_at`（旧库自动迁移）**与时间戳；提供创建、改客户、改状态、**改报价 `update_quote()`**、**手动改价 `update_total_price()`**、**标记收款 `set_paid()`**、按关键字/状态**搜索 `search_orders()`**、**收款汇总 `summarize()`**、**导出 CSV `export_orders_csv()`**，以及 `find_failed_order()` / `reopen_order()` 供重试幂等复用失败订单。 |
@@ -21,11 +21,12 @@
 | `print_engine.py` | **底层打印引擎** | 读取注册表获取真实桌面路径（兼容 OneDrive 重定向）；探测打印机按“**本次任务指定打印机 → 设置指定打印机 → 系统默认打印机 → 枚举本地+网络打印机**”优先级并过滤虚拟打印机；`_normalize` 统一转临时 PDF：图片（Pillow，支持 jpg/png/bmp/webp/gif/tiff）、**纯文本/日志/网页等文本文件（`_text_to_pdf`：编码探测 + 中文字体 + A4 分页折行）**、Word/Excel/PPT（win32com，打开前禁宏）、PDF 透传；格式白名单统一来自 `settings`；提供 `prepare_pdf()` 预转换供报价/预览复用，`execute(..., prepared_pdf=..., printer=...)` 复用结果并支持本次指定打印机；持有 **进程内 + 跨进程（Windows 命名互斥量）** 互斥锁，返回统一 `ProcessResult`；双轨制：模式 A 返回 `saved` 存桌面、模式 B 调用 SumatraPDF 静默打印并通过 `query_printer_jobs()` 记录队列作业数；模式 B 内阶梯降级；彻底失败兜底存桌面返回 `fallback`。 |
 | `test_watch_print.py` | **单元测试**（pytest，24 用例） | 覆盖文件名正则解析、`extract_json_object`、`validate_intent` 校验、中文数字 `_parse_cn_number` 边界、旧库 schema 自动迁移、`pipeline.process_file` 报价/订单/写库字段、`FileTracker` 指数退避/熔断/指纹去重、`PrintLogDB` 多线程并发写库、剪贴板需求 LLM 兜底路径、格式白名单单一来源、watch 不可重试失败直接熔断 dead、**Ollama 不可用 defer 指数退避与不消耗重试计数、截图需求视觉解析**。 |
 | `test_print_engine.py` | **引擎单元测试**（pytest，7 用例） | 图片转 PDF、虚拟打印机过滤、指定打印机优先级、未知后缀 `failed`、无实体机模式 A 返回 `saved`、**文本转 PDF（中文多行）**、**tiff/gif 图片转 PDF**。依赖 Windows（`pytest.importorskip("win32print")` + `skipif`）。 |
-| `test_orders_quote.py` | **报价/订单单元测试**（pytest，22 用例） | 报价计算、PDF 页数与缩略图、订单流水/状态/客户、确认框取消、确认打印、失败订单查找与重开、重试复用订单号、永久失败不可重试、自定义价格表与 settings.json 价格解析、确认框改份数/颜色/单双面后重算并回写订单与引擎意图、订单收款标记/搜索/汇总/CSV 导出、旧 orders 表自动迁移 paid 列、**截图需求解析、确认框指定打印机传递、重打订单（成功/缺失文件）、手动改价校验、扩展设置读取、数据库备份/清理/区间报表**。 |
+| `test_orders_quote.py` | **报价/订单单元测试**（pytest，23 用例） | 报价计算、PDF 页数与缩略图、订单流水/状态/客户、确认框取消、确认打印、失败订单查找与重开、重试复用订单号、永久失败不可重试、自定义价格表与 settings.json 价格解析、确认框改份数/颜色/单双面后重算并回写订单与引擎意图、订单收款标记/搜索/汇总/CSV 导出、旧 orders 表自动迁移 paid 列、**截图需求解析、确认框指定打印机传递、重打订单（成功/缺失文件）、手动改价校验、扩展设置读取、数据库备份/清理/区间报表、打包后项目目录锚定 exe 同级目录**。 |
 | `test_gui.py` | **GUI 自动化测试**（pytest，4 用例） | 使用 `QT_QPA_PLATFORM=offscreen` 离屏运行：确认框改参数实时重算金额与选择本次打印机；设置面板保存价格/Ollama/重试等字段；订单台账搜索、标记收款、改价、取消、触发重打信号；悬浮窗恢复/拖拽边缘缩放/最小尺寸限制/尺寸持久化。 |
 | `check_db.py` | **账本查看与维护工具（CLI）** | 以项目目录为基准连接 `print_logs.db`，支持 `--limit`、`--status`（含 `cancelled`）、`--date`、`--stats`（状态/模式/耗时/订单金额/收款汇总）、`--orders`（含收款状态）、`--daily [YYYY-MM-DD]` 对账日报、**`--range START END` 区间报表**、**`--backup` 在线备份到 `backups/`**、**`--prune-logs DAYS` 清理旧处理日志**、**`--prune-orders DAYS` 清理旧已取件/已取消订单**。 |
 | `main.py` | **统一入口** | `python main.py [gui\|watch\|stats]`：默认启动 GUI；`watch` 把后续参数透传给 `watch_print.py`；`stats` 把后续参数透传给 `check_db.py`。 |
-| `build.bat` | **打包脚本** | 调用 PyInstaller 将 `main.py` 打包为 `dist\AIPrintShop\AIPrintShop.exe`（windowed，带应用图标与 pywin32/pypdfium2 hidden imports）；本轮已实际执行打包验证成功（产物生成于 `dist/`，不入库，运行时仍需在目标机实测）。 |
+| `build.bat` | **打包脚本** | 调用 PyInstaller 将 `main.py` 打包为 `dist\AIPrintShop\AIPrintShop.exe`（windowed，带应用图标与 pywin32/pypdfium2 hidden imports，`--add-data assets;assets` 打包图标资源），并把 `DEPLOY.md` 复制到发布目录；已实际执行打包并离屏启动验证成功（产物生成于 `dist/`，不入库）。 |
+| `DEPLOY.md` | **部署与使用指南**（随包发布） | 面向门店目标电脑的完整说明书：要发送哪些文件、目标机需安装的 Ollama/模型/SumatraPDF/Office/WPS/打印机驱动、逐步安装与首次设置、试打验证、数据文件位置与备份、常见故障排查、升级与卸载；`build.bat` 会自动复制为 `dist\AIPrintShop\DEPLOY.md`。 |
 | `tools/make_icon.py` | **图标生成脚本** | 用 Pillow 程序化绘制并生成多尺寸应用图标 `assets/app.ico`（256/128/64/48/32/16）。 |
 | `tools/install_shortcut.py` | **桌面快捷方式安装脚本** | 在真实桌面（兼容 OneDrive 重定向）创建 `AI打印管家.lnk`：目标为 `pythonw.exe`，参数为 `main.py`，工作目录为项目根，图标为 `assets/app.ico`，实现双击无黑框启动。 |
 | `assets/app.ico` | **应用图标** | 桌面快捷方式与窗口使用的小打印机图标。 |
@@ -607,7 +608,7 @@ python main.py stats --prune-orders 90              # 清理 90 天前的已取�
 ### 7. 自动化测试与打包验证
 
 - 新增 `test_gui.py`，以 `QT_QPA_PLATFORM=offscreen` 离屏测试确认框、设置面板、订单台账交互，无需真实桌面；
-- 测试总数 **42 → 57**（watch 24 / engine 7 / orders+quote 22 / GUI 4）；
+- 测试总数 **42 → 58**（watch 24 / engine 7 / orders+quote 23 / GUI 4）；
 - 本机实际执行 `build.bat`（PyInstaller 6.22.3）打包成功：生成 `dist/AIPrintShop/AIPrintShop.exe`（约 9.3 MB，带应用图标与 pywin32/pypdfium2 hidden imports，产物不入库）；仍需在门店目标机启动一次确认 COM/打印机/托盘运行时行为。
 
 ### 8. 悬浮窗可用鼠标拖拽缩放大小
@@ -812,6 +813,8 @@ build.bat
 ```
 
 > 默认数据库 `print_logs.db` 固定在项目根目录（以 `settings.py` 所在目录为基准），无论从哪个工作目录启动都保持一致；GUI 运行日志写入 `logs/app.log`；悬浮窗 ⚙️ 设置面板可配置监控目录、打印机、价格表、Ollama 模型/超时/重试、文件稳定等待与自动确认开关，保存到 `settings.json`（不入库）；`watch` 命令行未显式传参时也会读取这些设置。
+>
+> **分发给别的电脑**：把 `dist\AIPrintShop` 整个文件夹（含 exe、`_internal` 与 `DEPLOY.md`）压缩发过去即可，目标机的 Ollama、模型、SumatraPDF、Office/WPS、打印机驱动等安装步骤与排障说明见 `DEPLOY.md`。打包版的数据目录已改为 exe 同级目录，`settings.json` / `print_logs.db` / `logs` 都生成在 exe 旁边。
 
 ### 🖥️ 桌面快捷方式（一键启动，无黑框）
 
@@ -837,11 +840,11 @@ pip install pytest
 pytest test_watch_print.py test_print_engine.py test_orders_quote.py test_gui.py -v
 ```
 
-当前共 **57 个用例**：
+当前共 **58 个用例**：
 
 - `test_watch_print.py`（24 个）：文件名意图解析、JSON 提取、`validate_intent` 校验、`_parse_cn_number` 边界、`一百份` 解析、旧库迁移、`pipeline.process_file` 报价/订单/写库、`FileTracker` 退避/熔断/去重、并发写库、剪贴板 LLM 兜底、格式白名单单一来源、watch 不可重试失败直接 dead、Ollama 不可用 defer 且不消耗重试计数、**defer 指数退避、截图需求视觉解析及服务不可用异常**。
 - `test_print_engine.py`（7 个）：图片转 PDF、虚拟打印机过滤、指定打印机优先级、未知后缀 `failed`、模式 A 返回 `saved`、文本转 PDF、tiff/gif 转 PDF（依赖 Windows，非 Windows 自动跳过）。
-- `test_orders_quote.py`（22 个）：报价计算、PDF 页数与缩略图、订单流水/状态/客户、确认取消、确认打印、失败订单查找与重开、重试复用同一订单号、prepare 永久失败不可重试、引擎失败消息判永久错误、自定义价格表与 settings.json 价格解析、确认框改参数重算并回写订单/引擎意图、收款标记/搜索/汇总/CSV 导出、orders 表 paid 列自动迁移、**截图需求流程与 defer、确认框指定打印机传递、重打订单成功/缺失文件、手动改价校验、扩展用户设置、备份/清理/区间报表**。
+- `test_orders_quote.py`（23 个）：报价计算、PDF 页数与缩略图、订单流水/状态/客户、确认取消、确认打印、失败订单查找与重开、重试复用同一订单号、prepare 永久失败不可重试、引擎失败消息判永久错误、自定义价格表与 settings.json 价格解析、确认框改参数重算并回写订单/引擎意图、收款标记/搜索/汇总/CSV 导出、orders 表 paid 列自动迁移、**截图需求流程与 defer、确认框指定打印机传递、重打订单成功/缺失文件、手动改价校验、扩展用户设置、备份/清理/区间报表、打包态数据目录指向 exe 同级**。
 - `test_gui.py`（4 个，离屏）：**确认框改参数实时重算与选择打印机、设置面板保存全部字段、订单台账搜索/收款/改价/取消/重打信号、悬浮窗边缘缩放与尺寸记忆**。
 
 ## 🗺️ 后续可选优化

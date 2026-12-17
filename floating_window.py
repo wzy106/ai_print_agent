@@ -22,8 +22,8 @@ from datetime import datetime
 # 依赖导入与全局配置
 # ==========================================
 from settings import (
-    DEFAULT_LOG_DIR, PRICE_KEYS, PRICE_PER_SHEET, default_config, load_user_settings,
-    save_user_settings,
+    ASSETS_DIR, DEFAULT_LOG_DIR, PRICE_KEYS, PRICE_PER_SHEET, default_config,
+    load_user_settings, save_user_settings,
 )
 from watch_print import PrintLogDB, fetch_ollama_models, model_installed
 from pipeline import ConfirmDecision, process_file, reprint_order
@@ -888,7 +888,7 @@ class FloatingWindow(QWidget):
 
     def init_tray(self):
         """【初始化系统托盘】在右下角任务栏生成图标（优先使用 assets/app.ico）"""
-        icon_path = Path(__file__).resolve().parent / "assets" / "app.ico"
+        icon_path = ASSETS_DIR / "app.ico"
         if icon_path.exists():
             app_icon = QIcon(str(icon_path))
             self.setWindowIcon(app_icon)

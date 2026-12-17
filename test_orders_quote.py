@@ -573,6 +573,16 @@ def test_default_config_reads_extended_user_settings(tmp_path, monkeypatch):
     assert cfg.auto_confirm is True
 
 
+def test_settings_frozen_project_dir_uses_exe_directory(tmp_path, monkeypatch):
+    import settings
+
+    exe_path = tmp_path / "AIPrintShop" / "AIPrintShop.exe"
+    exe_path.parent.mkdir()
+    monkeypatch.setattr(settings.sys, "frozen", True, raising=False)
+    monkeypatch.setattr(settings.sys, "executable", str(exe_path))
+    assert settings._resolve_project_dir() == exe_path.parent
+
+
 def test_check_db_backup_prune_and_range(tmp_path, capsys):
     import check_db
 

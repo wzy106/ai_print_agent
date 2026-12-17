@@ -5,11 +5,27 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
-# 项目根目录（以本文件位置为基准，避免启动目录不同导致数据库/日志路径漂移）
-PROJECT_DIR = Path(__file__).resolve().parent
+
+def _resolve_project_dir() -> Path:
+    """数据目录锚点：源码运行取项目根；PyInstaller 打包后取 exe 所在目录。
+
+    PyInstaller 运行时 ``__file__`` 位于 ``_internal`` 里，若继续用它，
+    数据库/settings.json/logs 会被藏进 ``_internal``；打包后改为 exe 同级目录更直观。
+    """
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent
+
+
+# 项目根目录/数据目录（源码运行=源码目录；打包运行=exe 同级目录）
+PROJECT_DIR = _resolve_project_dir()
+# 只读资源目录：源码运行=项目根；PyInstaller 运行=解包目录（_internal）
+BUNDLE_DIR = Path(getattr(sys, "_MEIPASS", PROJECT_DIR))
+ASSETS_DIR = BUNDLE_DIR / "assets"
 
 DEFAULT_WATCH_DIR = Path(r"C:\打印接收")
 DEFAULT_OLLAMA_HOST = os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434").rstrip("/")
